@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { meaningLine, needed, type Item } from "./ai";
 import { actions, confirmText, stateLine, type ToolRow } from "./connect";
-import { meaningAvailable } from "./palette";
+import { meaningAvailable } from "./paletteModel";
 
 const row = (state: ToolRow["state"], more: Partial<ToolRow> = {}): ToolRow => ({
   id: "cursor", name: "Cursor", path: "/home/u/.cursor/mcp.json", state, reason: null, old: [],

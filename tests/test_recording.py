@@ -353,3 +353,113 @@ def test_the_app_page_may_post(client):
         "Access-Control-Request-Headers": "authorization,content-type"})
     assert preflight.status_code == 200
     assert client.post("/recording/start").status_code == 401
+
+
+# ------------------------------------------------------------------ the one-click path, with a fake shell
+class FakeShell:
+    """The desktop app's side of the link: it writes the two tracks the way the recorder does and answers the engine
+    the way `lib.rs` does. Answers are sent by `answer()`, because the real shell answers on another thread."""
+
+    def __init__(self, engine, lines):
+        self.engine, self.lines, self.seen, self.folder = engine, lines, 0, None
+
+    def answer(self) -> None:
+        new, self.seen = self.lines[self.seen:], len(self.lines)
+        for line in new:
+            if line.startswith("@@ record start "):
+                data = json.loads(line[len("@@ record start "):])
+                if self.folder is not None:
+                    self.engine.on_shell(f'recorder error {json.dumps({"folder": data["folder"], "message": "A recording is already running."})}')
+                    continue
+                self.folder = Path(data["folder"])
+                for name, value in (("mic.wav", 900), ("system.wav", -700)):
+                    with wave.open(str(self.folder / name), "wb") as w:
+                        w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
+                        w.writeframes(struct.pack("<h", value) * 32000)
+                (self.folder / "recording.json").write_text('{"finished": false, "marks": []}', encoding="utf-8")
+                self.engine.on_shell(f'recorder recording {json.dumps({"folder": str(self.folder), "seconds": 0})}')
+            elif line == "@@ record stop" and self.folder is not None:
+                (self.folder / "recording.json").write_text('{"finished": true, "seconds": 2.0, "marks": []}', encoding="utf-8")
+                self.engine.on_shell(f'recorder stopped {json.dumps({"folder": str(self.folder), "seconds": 2.0})}')
+                self.folder = None
+
+
+@pytest.fixture
+def no_programs(monkeypatch):
+    """Nothing on the recording path may start another program (Meetily above all)."""
+    def refuse(*args, **kwargs):
+        raise AssertionError(f"a program was started: {args!r}")
+
+    monkeypatch.setattr("vault_ingest.desktop.launch_app", refuse)
+    monkeypatch.setattr("vault_ingest.watcher_meetings.open_meetily", refuse)
+    monkeypatch.setattr("vault_ingest.transcribe.RecordingQueue.start", lambda self: None)   # polled by hand here
+
+
+def transcribe_queue(engine, monkeypatch, vault):
+    seen = []
+
+    def fake(path, **kwargs):
+        seen.append(sorted(p.name for p, _ in audio_tracks(Path(path))))
+        return Transcript("[00:00:00] **Me:** Hello.\n", "en", "large-v3", "cpu", "int8", 2)
+
+    monkeypatch.setattr("vault_ingest.transcribe.transcribe_path", fake)
+    queue = engine._recording_queue()
+    queue.poll()
+    queue.poll()                                         # a second look: files that stood still since the first
+    while queue._jobs:
+        queue._transcribe(queue._jobs.pop(0))
+    return seen, sorted(p.name for p in (vault / "00_Inbox").iterdir())
+
+
+def test_record_in_the_popup_to_a_transcript_without_meetily(engine, client, lines, vault, monkeypatch, no_programs):
+    shell = FakeShell(engine, lines)
+    engine.companion.tick(1000.0, [MEET])
+    session = engine.companion.session
+    engine.meeting_map.put(session.meeting_key, "Acme")
+    rec = client.post(f"/sessions/{session.id}/record", headers=AUTH).json()        # Record in the popup
+    shell.answer()
+    assert client.get("/popup", headers=AUTH).json()["recording"]["state"] == "recording"
+    folder = Path(rec["folder"])
+    with wave.open(str(folder / "mic.wav")) as m, wave.open(str(folder / "system.wav")) as s:
+        assert m.getnframes() == s.getnframes() == 32000                             # both tracks, equal length
+    assert transcribe_queue(engine, monkeypatch, vault)[0] == []                     # not taken while recording
+    client.post("/recording/stop", headers=AUTH)                                     # Stop in the popup
+    shell.answer()
+    assert engine.recording["state"] == "stopped"
+    seen, inbox = transcribe_queue(engine, monkeypatch, vault)
+    assert seen == [["mic.wav", "system.wav"]] and len(inbox) == 1 and inbox[0].startswith("Acme - ")
+    assert client.get("/popup", headers=AUTH).json()["stage"] in ("writing", "ready")
+
+
+def test_record_from_the_rail_and_a_second_call_during_a_recording(engine, client, lines, vault, monkeypatch,
+                                                                   no_programs):
+    shell = FakeShell(engine, lines)
+    rec = client.post("/recording/start", headers=AUTH).json()                       # the main window's rail
+    shell.answer()
+    assert rec["manual"] and engine.recording_active()
+    engine.s.auto_record = True
+    engine.tick(1000.0, [MEET])                                                       # a call starts meanwhile
+    shell.answer()
+    assert len(sent(lines, "record start")) == 1                                     # still one recording
+    assert engine.recording["folder"] == rec["folder"] and engine.recording["state"] == "recording"
+    assert sent(lines, "popup show")[-1]["activate"] is False                        # the popup, without focus
+    client.post("/recording/stop", headers=AUTH)
+    shell.answer()
+    assert engine.recording["state"] == "stopped" and engine.recording["folder"] == rec["folder"]
+    assert len(transcribe_queue(engine, monkeypatch, vault)[1]) == 1
+
+
+def test_an_install_set_to_meetily_transcribes_only_the_apps_recordings(engine, client, lines, vault, monkeypatch,
+                                                                        no_programs):
+    engine.s.transcript_source = "meetily"
+    engine.cfg = dataclasses.replace(engine.cfg, audio_settle_seconds=0)         # Meetily's files count as settled
+    old = engine.cfg.recordings_folder / "Old Meetily call 2026-11-01"
+    old.mkdir(parents=True)
+    (old / "audio.mp4").write_bytes(b"x" * 100)                                       # exported from Meetily's database
+    shell = FakeShell(engine, lines)
+    client.post("/recording/start", headers=AUTH)
+    shell.answer()
+    client.post("/recording/stop", headers=AUTH)
+    shell.answer()
+    seen, inbox = transcribe_queue(engine, monkeypatch, vault)
+    assert seen == [["mic.wav", "system.wav"]] and len(inbox) == 1

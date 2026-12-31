@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
+from . import perf
 from .parsers import AUDIO_EXTENSIONS
 from .sessions import hms
 
@@ -255,8 +256,9 @@ def whisper_source(model_name: str) -> str:
     return downloaded(model_name)
 
 
-def load_whisper(model_name: str, device: str):
-    """Return (model, device, compute_type). CUDA float16, then int8_float16, then CPU int8."""
+def load_whisper(model_name: str, device: str, attempts: list | None = None):
+    """Return (model, device, compute_type). CUDA float16, then int8_float16, then CPU int8; or only the
+    `attempts` the caller allows (the ones that leave the video-memory floor free)."""
     try:
         add_nvidia_dll_directories()
         _compat_pyav()
@@ -268,7 +270,7 @@ def load_whisper(model_name: str, device: str):
         raise TranscriberUnavailable(f"CUDA libraries failed to load: {e}") from e
 
     errors = []
-    attempts = _device_attempts(device)
+    attempts = [tuple(a) for a in attempts] if attempts else _device_attempts(device)
     for dev, compute in attempts:
         log.info("Loading Whisper %s on %s (%s).", model_name, dev, compute)
         for handler in log.handlers:
@@ -325,7 +327,25 @@ def _parent_should_stop() -> bool:
     if _whisper_should_stop():
         return True
     manager = current_manager()
-    return bool(manager is not None and paused_now(manager.s))
+    # also stops a transcription that leaves less video memory free than the floor; it is planned smaller next time
+    return bool(manager is not None and (paused_now(manager.s) or manager.whisper_floor_broken()))
+
+
+def _floor_attempts(model_name: str, device: str) -> list[tuple[str, str]]:
+    """The loads Whisper may try: all of them, or with a model manager only those that leave the floor free."""
+    from .gpu import current_manager
+
+    attempts = _device_attempts(device)
+    manager = current_manager()
+    return manager.whisper_attempts(attempts, model_name) if manager is not None else attempts
+
+
+def _floor_watch_off() -> None:
+    from .gpu import current_manager
+
+    manager = current_manager()
+    if manager is not None:
+        manager.whisper_done()
 
 
 def spawn_whisper_child(job: dict, should_stop: Callable[[], bool]) -> ChildRun:
@@ -346,10 +366,12 @@ def spawn_whisper_child(job: dict, should_stop: Callable[[], bool]) -> ChildRun:
     proc = None
     try:
         try:
+            # below normal priority: the desktop and whatever the user does go first
             proc = subprocess.Popen(
                 [sys.executable, "-m", "vault_ingest.whisper_worker", job_name],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_fh,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                creationflags=perf.background_flags())
+            perf.lower_priority(proc.pid)
         except OSError as e:
             err_fh.write(str(e))
             proc = None
@@ -435,6 +457,15 @@ def _one_child(job: dict, spawn: Callable, device: str, compute: str) -> ChildRu
     return child
 
 
+def _check_ram(attempts: list[tuple[str, str]], model_name: str) -> None:
+    """Stop here (GpuInterrupted) when speech to text would leave this computer without memory."""
+    from .gpu import current_manager
+
+    manager = current_manager()
+    if manager is not None:
+        manager.check_whisper_ram(attempts, model_name)
+
+
 def _transcribe_isolated(path: Path, *, model_name: str, device: str, language: str, initial_prompt: str,
                          me_name: str, clip_end: float | None, unload: bool,
                          spawn: Callable) -> Transcript:
@@ -442,22 +473,29 @@ def _transcribe_isolated(path: Path, *, model_name: str, device: str, language: 
     from .gpu import GpuInterrupted
 
     started = time.perf_counter()
-    if unload:
-        unload_lm_studio()
-    _mark_whisper(True)
+    # Take the card for Whisper first (raises GpuInterrupted while the other engine process has the chat model
+    # on it), then unload this process's chat model: the two never hold the card together.
     _set_transcribing(True)
     try:
-        first = _device_attempts(device)[0]
+        if unload:
+            unload_lm_studio()
+        _mark_whisper(True)
+        attempts = _floor_attempts(model_name, device)
+        _check_ram(attempts, model_name)
+        first = attempts[0]
         job = {"mode": "transcribe", "model": model_name, "device": device, "path": str(path),
-               "language": language, "initial_prompt": initial_prompt, "me_name": me_name, "clip_end": clip_end}
+               "language": language, "initial_prompt": initial_prompt, "me_name": me_name, "clip_end": clip_end,
+               "attempts": [list(a) for a in attempts]}
         child = _one_child(job, spawn, first[0], first[1])
         if child.cancelled or (child.payload and child.payload.get("interrupted")):
             raise GpuInterrupted("GPU hold")
         if _child_ok(child):
             return _transcript_from(child.payload or {}, model_name, language, started)
-        if (device or "auto").strip().lower() == "cpu":
+        if first[0] == "cpu":
             raise TranscriptionError(_child_reason(child, "cpu", "int8"))
-        cpu_job = dict(job, device="cpu")
+        _floor_watch_off()                               # the retry is on the processor
+        _check_ram([("cpu", "int8")], model_name)
+        cpu_job = dict(job, device="cpu", attempts=[["cpu", "int8"]])
         cpu = _one_child(cpu_job, spawn, "cpu", "int8")
         if cpu.cancelled or (cpu.payload and cpu.payload.get("interrupted")):
             raise GpuInterrupted("GPU hold")
@@ -466,6 +504,7 @@ def _transcribe_isolated(path: Path, *, model_name: str, device: str, language: 
             return _transcript_from(cpu.payload or {}, model_name, language, started)
         raise TranscriptionError(_child_reason(cpu, "cpu", "int8"))
     finally:
+        _floor_watch_off()
         _mark_whisper(False)
         _set_transcribing(False)
 
@@ -537,9 +576,9 @@ def release_model(model) -> None:
 class Engine:
     """One loaded model, reused for a compare run. Call `close` before any LLM request."""
 
-    def __init__(self, model_name: str, device: str):
+    def __init__(self, model_name: str, device: str, attempts: list | None = None):
         self.model_name = model_name
-        self.model, self.device, self.compute_type = load_whisper(model_name, device)
+        self.model, self.device, self.compute_type = load_whisper(model_name, device, attempts)
 
     def transcribe(self, path: Path, language: str, initial_prompt: str,
                    clip_end: float | None = None, speaker: str | None = None) -> list[Segment]:
@@ -558,25 +597,34 @@ def read_glossary(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def audio_tracks(path: Path) -> list[tuple[Path, str]]:
-    """`(file, role)` with role `mic`, `other`, or `mixed`. Two roles mean separate tracks."""
-    folder = path if path.is_dir() else path.parent
-    files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS] if folder.is_dir() else []
-    if path.is_file() and path not in files:
-        files = [path]
+_TRACK_WORD = re.compile(r"(?<![^\W_])(?:(mic|microphone)|system|loopback|speaker|desktop)(?![^\W_])", re.IGNORECASE)
 
-    def role(name: str) -> str | None:
-        stem = name.lower()
-        if "mic" in stem or "microphone" in stem:
-            return "mic"
-        if any(k in stem for k in ("system", "loopback", "speaker", "desktop")):
-            return "other"
+
+def _track(path: Path) -> tuple[str, str] | None:
+    """`(role, the rest of the name)` for one track of a recording: `mic.wav`, `Call 3 system.wav`."""
+    found = _TRACK_WORD.search(path.stem)
+    if found is None:
         return None
+    return "mic" if found.group(1) else "other", (path.stem[:found.start()] + path.stem[found.end():]).lower()
 
-    mic = [p for p in files if role(p.stem) == "mic"]
-    other = [p for p in files if role(p.stem) == "other"]
-    if mic and other:
-        return [(mic[0], "mic"), (other[0], "other")]
+
+def audio_tracks(path: Path) -> list[tuple[Path, str]]:
+    """`(file, role)` with role `mic`, `other`, or `mixed`. Two roles mean separate tracks.
+
+    Two files are one recording only when their names differ in nothing but the track word. The inbox holds other
+    calls next to this one ("Globex - Microsoft licences", "Initech - System review"), and their audio must never
+    end up in this call's transcript."""
+    folder = path if path.is_dir() else path.parent
+    files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS) if folder.is_dir() else []
+    # a recording's own folder (Meetily's audio.mp4 may have the two tracks beside it), or one file among others
+    wanted = [p for p in files if path.is_dir() or path.name.lower() == "audio.mp4" or p == path]
+    for first in wanted:
+        mine = _track(first)
+        for second in files if mine else ():
+            theirs = _track(second)
+            if theirs and theirs[0] != mine[0] and theirs[1] == mine[1]:
+                mic, other = (first, second) if mine[0] == "mic" else (second, first)
+                return [(mic, "mic"), (other, "other")]
     target = path if path.is_file() else next((p for p in files if p.name.lower() == "audio.mp4"), None)
     if target is None:
         raise TranscriptionError(f"No audio file in {folder}")
@@ -779,6 +827,7 @@ class RecordingQueue:
         self.clients = clients or (lambda: [])
         self.should_skip = should_skip
         self.gpu = None
+        self.own_only = False        # only the desktop app's recordings (folders with recording.json)
         self.pending: dict[str, PendingAudio] = {}
         self.inflight: set[str] = set()
         self._jobs: list[Path] = []
@@ -786,6 +835,7 @@ class RecordingQueue:
         self._wake = threading.Event()
         self._stop = False
         self._missing = False
+        self._blocked: str | None = None
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._worker, name="whisper-queue", daemon=True)
@@ -833,8 +883,10 @@ class RecordingQueue:
             audio = recording_audio(folder)
             if audio is None:
                 continue
-            size = audio.stat().st_size
             finished = recorder_finished(folder)
+            if finished is None and self.own_only:
+                continue
+            size = audio.stat().st_size
             if not finished:
                 seen = self.pending.get(key)
                 if seen is None or seen.size != size:
@@ -863,8 +915,11 @@ class RecordingQueue:
             self._wake.clear()
             while self._jobs and not self._stop:
                 if self.gpu is not None and (reason := self.gpu.start_blocked()):
-                    log.info("Not starting transcription (%s).", reason)
+                    if reason != self._blocked:           # once per reason: waiting for an idle PC can take hours
+                        log.info("Not starting transcription (%s).", reason)
+                        self._blocked = reason
                     break
+                self._blocked = None
                 folder = self._jobs.pop(0)
                 try:
                     self._transcribe(folder)

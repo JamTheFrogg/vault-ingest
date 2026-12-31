@@ -24,6 +24,10 @@ from typing import Callable, Iterable
 
 import httpx
 
+from . import guard, perf
+from .nvml import Nvml, NvmlError
+from .config import is_local_url
+
 log = logging.getLogger("vault_ingest")
 
 STATE_NAME = "gpu-state.json"
@@ -60,6 +64,11 @@ def pid_alive(pid: int) -> bool:
 
 TTL_SECONDS = 120
 MEETING_FRESH_SECONDS = 180
+SMI_FALLBACK_SECONDS = 60         # without NVML, the background check may start nvidia-smi this often at most
+WHISPER_CHECK_AFTER = 30          # seconds into a transcription before the free video memory is measured
+WHISPER_CHECK_EVERY = 20
+HOLD_UNLOAD_SECONDS = 45          # a note waiting for the user to leave gives the card back after this long
+RUN_NOW_GRACE_SECONDS = 90        # "Run now" ends this long after the last waiting job is done
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 FULLSCREEN_VRAM_MB = 500          # a fullscreen window is a game only above this much of its own GPU memory
 SERVER_START_TIMEOUT = 60
@@ -93,22 +102,25 @@ def run_external(argv, *, timeout: float, label: str, run: Callable | None = Non
     return proc
 
 
-def http_call(method: str, url: str, *, timeout, label: str | None = None, client=None, **kw):
-    """One HTTP call. Logs before and after, including a timeout or a connection error."""
+def http_call(method: str, url: str, *, timeout, label: str | None = None, client=None, quiet: bool = False, **kw):
+    """One HTTP call. Logs before and after, including a timeout or a connection error. `quiet`: for a check that
+    repeats, only in a verbose log."""
     label = label or f"HTTP {method} {url}"
-    log.info("Starting %s (timeout %s)", label, timeout_label(timeout))
+    level = logging.DEBUG if quiet else logging.INFO
+    log.log(level, "Starting %s (timeout %s)", label, timeout_label(timeout))
     try:
         if client is not None:
             response = client.request(method, url, timeout=timeout, **kw)
         else:
+            kw.setdefault("trust_env", not is_local_url(url))     # see LOCAL_NO_PROXY
             response = httpx.request(method, url, timeout=timeout, **kw)
     except httpx.TimeoutException as e:
-        log.info("Finished %s: timed out (%s)", label, e)
+        log.log(level, "Finished %s: timed out (%s)", label, e)
         raise
     except httpx.HTTPError as e:
-        log.info("Finished %s: %s", label, e)
+        log.log(level, "Finished %s: %s", label, e)
         raise
-    log.info("Finished %s: %s", label, response.status_code)
+    log.log(level, "Finished %s: %s", label, response.status_code)
     return response
 
 PATH_MARKERS = (
@@ -125,7 +137,8 @@ DEFAULT_HELPERS = (
     "CrashReportClient.exe", "CrashReporter.exe", "CrashHandler.exe", "BugSplatHD64.exe",
     "EasyAntiCheat.exe", "EasyAntiCheat_EOS.exe", "start_protected_game.exe", "BEService.exe",
     "BEService_x64.exe", "service.exe", "steamerrorreporter.exe", "steamerrorreporter64.exe",
-    "UE4PrereqSetup_x64.exe", "vc_redist.x64.exe", "dxsetup.exe",
+    "wallpaper32.exe", "wallpaper64.exe", "webwallpaper32.exe", "webwallpaper64.exe",     # Wallpaper Engine
+    "wallpaperservice32.exe", "ui32.exe", "UE4PrereqSetup_x64.exe", "vc_redist.x64.exe", "dxsetup.exe",
 )
 DEFAULT_FULLSCREEN_IGNORE = (
     "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe",
@@ -161,6 +174,11 @@ class GpuRules:
     helpers: frozenset[str] = field(default_factory=lambda: frozenset(n.lower() for n in DEFAULT_HELPERS))
     fullscreen_ignore: frozenset[str] = field(
         default_factory=lambda: frozenset(n.lower() for n in DEFAULT_FULLSCREEN_IGNORE))
+    # The user's own list ("These apps come first"). Not part of `names`: the game check of call detection
+    # reads `names`, and an app listed here must not turn a call into "game voice chat".
+    priority_apps: tuple[str, ...] = ()
+    games: bool = True                # pause for games (`path_markers`, `names`)
+    fullscreen: bool = True           # pause for a fullscreen app that uses the GPU
 
 
 def rules_from_toml(raw: dict | None) -> GpuRules:
@@ -171,15 +189,39 @@ def rules_from_toml(raw: dict | None) -> GpuRules:
     paths = raw.get("paths")
     helpers = raw.get("helpers")
     return GpuRules(
+        priority_apps=tuple(str(n) for n in raw.get("priority_apps") or ()),
+        games=bool(raw.get("games", defaults.games)),
+        fullscreen=bool(raw.get("fullscreen", defaults.fullscreen)),
         poll_seconds=float(raw.get("poll_seconds", defaults.poll_seconds)),
         resume_after_seconds=float(raw.get("resume_after_seconds", defaults.resume_after_seconds)),
         vram_mb=int(raw.get("vram_mb", defaults.vram_mb)),
         hotkey=str(raw.get("hotkey", defaults.hotkey) or ""),
         path_markers=tuple(paths) if paths else defaults.path_markers,
         names=frozenset(str(n).lower() for n in names) if names else defaults.names,
-        helpers=frozenset(str(n).lower() for n in helpers) if helpers is not None else defaults.helpers,
+        # on top of the built-in list: a companion.toml copied by an older version must not bring back a false game
+        helpers=defaults.helpers | frozenset(str(n).lower() for n in helpers or ()),
         fullscreen_ignore=frozenset(str(n).lower() for n in ignore) if ignore else defaults.fullscreen_ignore,
     )
+
+
+def rules_with_env(rules: GpuRules, values: dict[str, str]) -> GpuRules:
+    """`rules` (companion.toml) with what Settings > Performance wrote to .env on top."""
+    import dataclasses
+
+    changes: dict = {}
+    if perf.KEY_APPS in values:
+        changes["priority_apps"] = perf.split_apps(values[perf.KEY_APPS])
+    for key, name in ((perf.KEY_GAMES, "games"), (perf.KEY_FULLSCREEN, "fullscreen")):
+        flag = perf.as_bool(values.get(key))
+        if flag is not None:
+            changes[name] = flag
+    for key, name, cast in ((perf.KEY_VRAM, "vram_mb", int), (perf.KEY_RESUME, "resume_after_seconds", float)):
+        try:
+            if key in values and float(values[key]) >= 0:
+                changes[name] = cast(float(values[key]))
+        except ValueError:
+            pass
+    return dataclasses.replace(rules, **changes) if changes else rules
 
 
 @dataclass(frozen=True)
@@ -198,7 +240,13 @@ class Foreground:
 @dataclass(frozen=True)
 class BusyHit:
     label: str
-    kind: str          # path | name | fullscreen | vram
+    kind: str          # path | name | app | fullscreen | vram
+
+    def reason(self) -> str:
+        """What the status area shows after "Paused: "."""
+        if self.kind == "vram":
+            return "other apps are using the graphics card"
+        return f"{self.label} is running"
 
     def paused_text(self) -> str:
         if self.kind == "vram":
@@ -211,13 +259,24 @@ def _norm_path(path: str) -> str:
 
 
 def detect_busy(procs: Iterable[Proc], foreground: Foreground | None, other_vram_mb: int | None,
-                ours_loaded: bool, rules: GpuRules, foreground_vram_mb: int | None = None) -> BusyHit | None:
-    """The GPU counts as busy when a game, a fullscreen app on the GPU, or someone else's VRAM says so."""
+                ours_loaded: bool, rules: GpuRules, foreground_vram_mb: int | None = None, *,
+                for_pause: bool = False) -> BusyHit | None:
+    """The GPU counts as busy when a game, a fullscreen app on the GPU, or someone else's VRAM says so.
+
+    `for_pause` is the pause decision: the user's own app list and switches apply. Without it this is the game
+    check of call detection, which only ever asks "is a game running" and ignores both."""
     from .desktop import proc_key
 
     helpers = {proc_key(h) for h in rules.helpers}
     names = {proc_key(n) for n in rules.names}
-    for proc in procs:
+    apps = {proc_key(n) for n in rules.priority_apps} if for_pause else set()
+    games = rules.games or not for_pause
+    procs = list(procs)
+    for proc in procs:                                    # the user's list first: its name is the clearer reason
+        name = proc_key(proc.name or Path(proc.exe or "").name)
+        if name and name in apps:
+            return BusyHit(proc.name or Path(proc.exe).name, "app")
+    for proc in procs if games else ():
         exe = _norm_path(proc.exe or "")
         name = proc_key(proc.name or Path(proc.exe or "").name)
         if name in helpers:
@@ -227,12 +286,12 @@ def detect_busy(procs: Iterable[Proc], foreground: Foreground | None, other_vram
                 return BusyHit(proc.name or Path(proc.exe).name or "a game", "path")
         if name and name in names:
             return BusyHit(proc.name, "name")
-    if foreground is not None and foreground.covers_screen:
+    if foreground is not None and foreground.covers_screen and (rules.fullscreen or not for_pause):
         if proc_key(foreground.process) not in {proc_key(n) for n in rules.fullscreen_ignore}:
             # A maximized everyday window is not a game. The process also has to be using the GPU.
             if foreground_vram_mb is not None and foreground_vram_mb > FULLSCREEN_VRAM_MB:
                 return BusyHit(foreground.process or "a fullscreen app", "fullscreen")
-    if not ours_loaded and other_vram_mb is not None and other_vram_mb > rules.vram_mb:
+    if not ours_loaded and other_vram_mb is not None and rules.vram_mb > 0 and other_vram_mb > rules.vram_mb:
         return BusyHit("the GPU", "vram")
     return None
 
@@ -247,6 +306,32 @@ def list_processes() -> list[Proc]:
         info = proc.info or {}
         found.append(Proc(int(info.get("pid") or 0), str(info.get("name") or ""), str(info.get("exe") or "")))
     return found
+
+
+SYSTEM_FOLDERS = ("\\windows\\", "/usr/lib/", "/usr/libexec/", "/system/library/", "/sbin/", "/usr/sbin/")
+
+
+def running_apps(procs: Iterable[Proc], window_pids: set[int] | None = None,
+                 skip: Iterable[str] = ()) -> list[dict]:
+    """The programs to pick from for "These apps come first": one row per name, those with a window first.
+    System services and this app's own processes are left out; a program can still be added by its file."""
+    from .desktop import proc_key
+
+    hidden = {proc_key(n) for n in skip} | {"", "vault-ingest", "llama-server", "python", "pythonw", "system",
+                                            "system idle process", "registry"}
+    rows: dict[str, dict] = {}
+    for proc in procs:
+        name = proc.name or Path(proc.exe or "").name
+        key = proc_key(name)
+        if key in hidden or proc.pid in (0, os.getpid()):
+            continue
+        exe = proc.exe or ""
+        if not exe or any(marker in _norm_path(exe) or marker in exe.lower() for marker in SYSTEM_FOLDERS):
+            continue
+        window = bool(window_pids and proc.pid in window_pids)
+        row = rows.setdefault(key, {"name": name, "exe": exe, "window": window})
+        row["window"] = row["window"] or window
+    return sorted(rows.values(), key=lambda r: (not r["window"], r["name"].lower()))
 
 
 def foreground_window() -> Foreground | None:
@@ -305,6 +390,11 @@ class GpuState:
     phase: str = "idle"          # idle | processing | paused
     transcribing: bool = False
     transcribing_pid: int = 0
+    chat_pid: int = 0            # the process that has the chat model on the card (or is loading it)
+    wait: str = ""               # why work waits although nothing is paused: "idle" = until the PC is idle,
+                                 # "memory" = until other programs leave enough RAM free
+    run_now: bool = False        # "Run now": what is waiting runs despite the idle rule or an automatic pause
+    load_note: str = ""          # where the last model load went and why (card, part of it, processor)
 
     @property
     def waiting(self) -> int:
@@ -370,7 +460,14 @@ class GpuStateStore:
         payload = json.dumps(state.to_json(), ensure_ascii=False, indent=2) + "\n"
         tmp = self.path.with_name(self.path.name + ".tmp")
         tmp.write_text(payload, encoding="utf-8")
-        os.replace(tmp, self.path)
+        for attempt in range(5):              # Windows refuses it while another process is reading the file
+            try:
+                os.replace(tmp, self.path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
 
     def load(self) -> GpuState:
         with self._thread, self._exclusive():
@@ -427,6 +524,52 @@ class GpuStateStore:
             self._write(state)
             return changed
 
+    # ---- one model on the card at a time: Whisper and the chat model each claim it here, under the file lock
+    def claim_chat(self, pid: int) -> str | None:
+        """Take the card for the chat model. None when taken; else why not: `paused` or `transcription`."""
+        with self._thread, self._exclusive():
+            state = self._read()
+            if state.paused:
+                return "paused"
+            if state.transcribing and pid_alive(state.transcribing_pid):
+                return "transcription"
+            if state.transcribing or state.chat_pid != pid:
+                state.transcribing, state.transcribing_pid, state.chat_pid = False, 0, pid
+                self._write(state)
+            return None
+
+    def release_chat(self, pid: int) -> None:
+        if not self.path.is_file():
+            return
+        with self._thread, self._exclusive():
+            state = self._read()
+            if state.chat_pid == pid:
+                state.chat_pid = 0
+                self._write(state)
+
+    def chat_owner(self) -> int:
+        """The live process that holds the card for the chat model, or 0. A dead owner is cleared."""
+        if not self.path.is_file():
+            return 0
+        state = self.load()
+        if not state.chat_pid:
+            return 0
+        if pid_alive(state.chat_pid):
+            return state.chat_pid
+        self.release_chat(state.chat_pid)
+        return 0
+
+    def claim_transcription(self, pid: int) -> bool:
+        """Take the card for Whisper. False while another live process has the chat model on it. This
+        process's own chat model does not stand in the way: the caller unloads it before Whisper loads."""
+        with self._thread, self._exclusive():
+            state = self._read()
+            if state.chat_pid and state.chat_pid != pid and pid_alive(state.chat_pid):
+                return False
+            state.transcribing, state.transcribing_pid = True, pid
+            self._write(state)
+            return True
+
     def transcription_active(self) -> bool:
         """True while a live process has said Whisper is running. A dead owner pid clears the flag."""
         if not self.path.is_file():
@@ -460,10 +603,12 @@ def transcribing_now(settings) -> bool:
 
 
 def mark_transcribing(settings, active: bool) -> None:
-    """Publish or clear the shared Whisper flag. The owner pid is this process."""
+    """Publish or clear the shared Whisper flag. The owner pid is this process. Raises `GpuInterrupted` when
+    another process has the chat model on the card: the two never hold it together."""
     store = GpuStateStore(Path(settings.system) / STATE_NAME)
     if active:
-        store.update(transcribing=True, transcribing_pid=os.getpid())
+        if not store.claim_transcription(os.getpid()):
+            raise GpuInterrupted("a note is being written")
         return
     if not store.path.is_file():
         return
@@ -645,6 +790,9 @@ class WorkGate:
         self.cancel = threading.Event()
         self._clients: list = []
         self._lock = threading.Lock()
+        # Set by GpuService. Called between two model requests, the one point where a note can wait without
+        # losing work: it returns when the work may go on, and may take as long as the user is at the PC.
+        self.hold: Callable[[], None] | None = None
 
     def bind(self, client) -> None:
         with self._lock:
@@ -664,9 +812,13 @@ class WorkGate:
     def clear(self) -> None:
         self.cancel.clear()
 
-    def check(self) -> None:
+    def check(self, wait: bool = True) -> None:
         if self.cancel.is_set():
             raise GpuInterrupted("GPU hold")
+        if wait and self.hold is not None:
+            self.hold()
+            if self.cancel.is_set():
+                raise GpuInterrupted("GPU hold")
 
 
 def make_manager(settings, **kw) -> "ModelManager":
@@ -696,11 +848,22 @@ class ModelManager:
         self._models_fn = models_fn
         self._ps_fn = ps_fn
         self._nvidia = nvidia
+        self._nvml = Nvml() if run is None and nvidia is None else None
+        self._smi_cache: dict[str, tuple[float, str | None]] = {}
         self._loaded_id: str | None = None
         self._held = False                 # we loaded it (or decided to keep it) for this process
         self.whisper_active = False
         self.gate: WorkGate | None = None
         self._exit_hook: Callable[[], None] | None = None
+        self.loading = False               # a model is being loaded right now
+        self.job = ""                      # what the work is for, in the guard's messages
+        self._told_unreachable = False     # LM Studio did not answer the last startup check, and the log says so
+        # set by GpuService: stop for good and tell the user. Without it (one-off commands) the job fails with the text
+        self.refuse: Callable[[str, str, guard.Reading, str | None], None] | None = None
+        self._catalogue_rows: list[dict] | None = None
+        self.perf: Callable[[], perf.Perf] = perf.load_perf      # the floor, read when a model is about to load
+        self._whisper_seen: dict = {}      # (model, number format) -> MB Whisper really took, once measured
+        self._whisper_watch: dict | None = None
 
     @property
     def managing(self) -> bool:
@@ -716,10 +879,26 @@ class ModelManager:
             return True
         return False
 
-    # ---- nvidia-smi
-    def _nvidia_text(self, args: list[str]) -> str | None:
+    # ---- GPU numbers: NVML in this process, nvidia-smi only when NVML does not work
+    def _nvidia_text(self, args: list[str], *, polling: bool = False) -> str | None:
+        """`polling` is for the check that repeats all day: it must not start a process every time."""
         if self._nvidia is not None:
             return self._nvidia(args)
+        if self._nvml is not None:
+            try:
+                return self._nvml.query(args)
+            except NvmlError as e:
+                log.debug("NVML: %s", e)
+        if not polling:
+            return self._smi_text(args)
+        now = time.monotonic()
+        cached = self._smi_cache.get(args[0])
+        if cached is None or now - cached[0] >= SMI_FALLBACK_SECONDS:
+            cached = (now, self._smi_text(args))
+            self._smi_cache[args[0]] = cached
+        return cached[1]
+
+    def _smi_text(self, args: list[str]) -> str | None:
         exe = self._which("nvidia-smi")
         if not exe:
             return None
@@ -736,7 +915,7 @@ class ModelManager:
     def vram_of(self, process_name: str) -> int | None:
         """Dedicated GPU memory of one process, or None when nvidia-smi did not list it."""
         text = self._nvidia_text(["--query-compute-apps=pid,process_name,used_gpu_memory",
-                                  "--format=csv,noheader,nounits"])
+                                  "--format=csv,noheader,nounits"], polling=True)
         if text is None:
             return None
         want = (process_name or "").lower()
@@ -750,20 +929,123 @@ class ModelManager:
         used, _total = self.vram_used_total()
         return used
 
-    def vram_used_total(self) -> tuple[int | None, int | None]:
-        text = self._nvidia_text(["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"])
+    def vram_used_total(self, *, polling: bool = False) -> tuple[int | None, int | None]:
+        """(used, total) MB of the card; with several cards, of the largest one (the one the models go to)."""
+        text = self._nvidia_text(["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+                                 polling=polling)
         if not text:
             return None, None
-        parts = [p.strip() for p in text.split(",")]
-        if len(parts) < 2:
+        cards = []
+        for line in text.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            try:
+                cards.append((int(parts[0]), int(parts[1])))
+            except (ValueError, IndexError):
+                continue
+        if not cards:
             return parse_vram_mb(text), None
+        return max(cards, key=lambda c: c[1])
+
+    # ---- the video memory that stays free
+    def _store(self) -> GpuStateStore:
+        return GpuStateStore(Path(self.s.system) / STATE_NAME)
+
+    def note_load(self, text: str) -> None:
+        """Where a model went and why, for the log and (through gpu-state.json) the status on screen."""
+        log.info("%s", text)
         try:
-            return int(parts[0]), int(parts[1])
-        except ValueError:
-            return None, None
+            self._store().update(load_note=text)
+        except OSError:
+            log.debug("Could not save the load note", exc_info=True)
+
+    def keep_floor(self) -> None:
+        """Between two model requests: give video memory back when other apps took some since the load.
+        Only the built-in engine places its own model; LM Studio decides for itself."""
+
+    def whisper_attempts(self, attempts: list[tuple[str, str]], model_name: str) -> list[tuple[str, str]]:
+        """The Whisper loads that leave the floor free, decided from what is free right now. Called after the
+        chat model is unloaded and before Whisper starts."""
+        used, total = self.vram_used_total()
+        floor = self.perf().floor_mb
+        kept, why = perf.plan_whisper(list(attempts), total_mb=total, used_mb=used, floor_mb=floor,
+                                      model_name=model_name, seen_mb=self._whisper_seen)
+        if why:
+            self.note_load(why)
+        on_card = bool(kept) and kept[0][0] == "cuda" and used is not None
+        self._whisper_watch = {"model": model_name, "compute": kept[0][1], "before": used, "floor": floor,
+                               "next": time.time() + WHISPER_CHECK_AFTER} if on_card else None
+        return kept
+
+    def whisper_done(self) -> None:
+        self._whisper_watch = None
+
+    def whisper_floor_broken(self, now: float | None = None) -> bool:
+        """Polled while Whisper runs on the card. True when less than the floor is free: the caller stops the
+        transcription, and the next try plans with what Whisper really took."""
+        watch = self._whisper_watch
+        now = time.time() if now is None else now
+        if watch is None or now < watch["next"]:
+            return False
+        watch["next"] = now + WHISPER_CHECK_EVERY
+        used, total = self.vram_used_total()
+        if perf.floor_holds(total, used, watch["floor"]) is not False:
+            return False
+        took = max(0, used - watch["before"])
+        self._whisper_seen[(watch["model"], watch["compute"])] = took + perf.FLOOR_TOLERANCE_MB
+        self._whisper_watch = None
+        self.note_load(f"Speech to text left only {perf.gb(total - used)} of video memory free; "
+                       f"{perf.gb(watch['floor'])} must stay free, so it starts again in a smaller form.")
+        return True
+
+    # ---- the memory guard
+    @property
+    def in_use(self) -> bool:
+        """A model of ours is loading or loaded. Answers from memory: the guard asks every two seconds."""
+        return self.loading or self.whisper_active or self._held
+
+    def read_memory(self, *, polling: bool = False) -> guard.Reading:
+        return guard.read_memory(lambda: self.vram_used_total(polling=polling))
+
+    def _refuse(self, why: str, reading: guard.Reading, suggestion: str | None = None) -> None:
+        """This does not fit: stop until the user changed something, instead of trying it on them."""
+        log.warning("Memory guard: %s Not loading it.", why)
+        if self.refuse is None:
+            from .llm import LLMUnavailable
+            raise LLMUnavailable(f"{why} Use a smaller model, or close programs that use memory.")
+        self.refuse("plan", why, reading, suggestion)
+        raise GpuInterrupted("memory")
+
+    def catalogue_rows(self) -> list[dict]:
+        """`lms ls --json`: the models on this computer with their sizes. [] when `lms` cannot say."""
+        if self._catalogue_rows is None:
+            exe = self._which("lms")
+            try:
+                proc = run_external([exe, "ls", "--json"], timeout=30, label="lms ls", run=self._run) if exe else None
+                data = json.loads(proc.stdout or "[]") if proc is not None and proc.returncode == 0 else []
+            except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+                data = []
+            self._catalogue_rows = [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
+        return self._catalogue_rows
+
+    def check_whisper_ram(self, attempts: list[tuple[str, str]], model_name: str) -> None:
+        reading = self.read_memory()
+        why = guard.whisper_ram_problem(attempts, model_name, reading)
+        if why:
+            self._refuse(why, reading)
+
+    def _gpu_share(self, model_id: str, context: int) -> list[str]:
+        """The `--gpu` part of `lms load`, decided from what is free right now."""
+        reading = self.read_memory()
+        rows = self.catalogue_rows()
+        plan = guard.plan_chat(size_mb=guard.size_of(rows, model_id), context=context, reading=reading,
+                               vram_floor_mb=self.perf().floor_mb)
+        if not plan.ok:
+            self._refuse(plan.why, reading, guard.smaller_model(rows, plan.budget_mb, model_id))
+        log.info("%s", plan.why)
+        return ["--gpu", plan.gpu] if plan.gpu else []
 
     def other_vram_mb(self) -> int | None:
-        text = self._nvidia_text(["--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"])
+        text = self._nvidia_text(["--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"], polling=True)
         if text is None:
             return None
         return parse_other_vram_mb(text, {os.getpid()})
@@ -879,12 +1161,12 @@ class ModelManager:
             data = data.get("models") or data.get("data") or []
         return [m for m in data if isinstance(m, dict)] if isinstance(data, list) else []
 
-    def server_reachable(self, timeout: float = 3) -> bool:
+    def server_reachable(self, timeout: float = 3, *, quiet: bool = False) -> bool:
         """True when port 1234 answers. A missing server is not an error."""
         if self._models_fn is not None:
             return True
         try:
-            http_call("GET", f"{self._root()}/api/v0/models", timeout=timeout, label="LM Studio port 1234")
+            http_call("GET", f"{self._root()}/api/v0/models", timeout=timeout, label="LM Studio port 1234", quiet=quiet)
             return True
         except httpx.HTTPError:
             return False
@@ -954,33 +1236,42 @@ class ModelManager:
         if not self.managing:
             return None
         if self.gate is not None:
-            self.gate.check()
-        if paused_now(self.s) or transcribing_now(self.s):
-            why = "paused" if paused_now(self.s) else "transcription"
+            self.gate.check(wait=False)
+        # the card is taken for the chat model here, under the file lock, so Whisper cannot start beside it
+        why = self._store().claim_chat(os.getpid())
+        if why:
             log.info("Not loading the chat model (%s).", why)
             raise GpuInterrupted(why)
         if self._held and self._loaded_id and self._is_loaded(self._loaded_id):
             log.info("Chat model %s is already loaded.", self._loaded_id)
             return self._loaded_id
-        self.ensure_server()
-        models = self.list_models()
-        model_id = choose_chat_model(self.s.llm_model, models)
-        if not model_id:
-            from .llm import NoModelLoaded
-            raise NoModelLoaded("Load a model in LM Studio (Developer tab) and start the server.")
-        context = int(getattr(self.s, "local_context", 8192) or 8192)
-        self.log_embedding_placement()
-        self.log_dedicated("before load")
-        # One slot: LM Studio's default of 4 copies the KV cache and, at 16k, spilled this 8 GB card.
-        self._lms("load", model_id, "--gpu", "max", "--context-length", str(context),
-                  "--parallel", "1", timeout=300)
+        self.loading = True
+        try:
+            self.ensure_server()
+            models = self.list_models()
+            model_id = choose_chat_model(self.s.llm_model, models)
+            if not model_id:
+                from .llm import NoModelLoaded
+                raise NoModelLoaded("Load a model in LM Studio (Developer tab) and start the server.")
+            context = int(getattr(self.s, "local_context", 8192) or 8192)
+            self.log_embedding_placement()
+            self.log_dedicated("before load")
+            share = self._gpu_share(model_id, context)
+            # One slot: LM Studio's default of 4 copies the KV cache and, at 16k, spilled this 8 GB card.
+            self._lms("load", model_id, *share, "--context-length", str(context),
+                      "--parallel", "1", timeout=300)
+        except BaseException:
+            self.loading = False
+            self._store().release_chat(os.getpid())       # nothing was loaded: the card is free for Whisper
+            raise
         if not self._wait_until(model_id, True):
             log.warning("`lms load %s` finished, but the model did not report state=loaded.", model_id)
         self._loaded_id = model_id
         self._held = True
+        self.loading = False
         self._register_exit()
         self.log_vram("after load")
-        log.info("Chat model %s is ready (context %d, GPU max, parallel 1).", model_id, context)
+        log.info("Chat model %s is ready (context %d, parallel 1).", model_id, context)
         if self.gate is not None and self.gate.cancel.is_set():
             self.unload_chat()
             raise GpuInterrupted("GPU hold")
@@ -990,6 +1281,7 @@ class ModelManager:
         """Unload the chat model we manage. Embeddings are never unloaded. Safe to call twice."""
         if not self.managing:
             return
+        self._store().release_chat(os.getpid())
         if not self.server_reachable():
             log.info("LM Studio is not running; skipping unload.")
             self._loaded_id = None
@@ -1029,9 +1321,12 @@ class ModelManager:
 
     def startup_cleanup(self) -> bool:
         """Unload a leftover chat model. False when LM Studio could not be reached, so the caller can try later."""
-        if not self.server_reachable():
-            log.info("LM Studio is not reachable; the startup check will be tried again.")
+        if not self.server_reachable(quiet=self._told_unreachable):
+            if not self._told_unreachable:        # tried again every 30 seconds: one line, not three per try
+                log.info("LM Studio is not reachable; the startup check is repeated quietly until it is.")
+            self._told_unreachable = True
             return False
+        self._told_unreachable = False
         try:
             self.check_embeddings()
         except Exception:  # noqa: BLE001
@@ -1098,14 +1393,28 @@ class GpuService:
 
     def __init__(self, settings, rules: GpuRules, vault, *, is_companion: bool = False,
                  detect: Callable[[], BusyHit | None] | None = None,
-                 meetings_dir: Path | None = None):
+                 meetings_dir: Path | None = None, env_file: Path | None = None,
+                 idle: Callable[[], float | None] | None = None):
         self.s = settings
         self.rules = rules
+        self._toml_rules = rules                         # as companion.toml has them; .env is applied on top
+        self.env_file = Path(env_file) if env_file is not None else None
+        self._env_stamp: tuple | None = None
+        self.perf = perf.Perf()
+        self._idle = idle or perf.idle_seconds
+        self._idle_read: tuple[float, float | None] | None = None
+        self._card: tuple[float, int | None] | None = None
+        self._run_now_idle_since: float | None = None
+        self._clock: Callable[[], float] = time.time
+        self._sleep: Callable[[float], None] = time.sleep
         self.vault = vault
         self.is_companion = is_companion
-        self.manager = make_manager(settings)
-        self.manager.gate = WorkGate()
-        self.gate = self.manager.gate
+        self.gate = WorkGate()
+        self.manager = self.bind(make_manager(settings))
+        self.memory = guard.MemoryGuard(
+            read=lambda: self.manager.read_memory(polling=True), busy=self._memory_job, stop_work=self._memory_stop,
+            run_file=guard.RunFile(Path(settings.system), "companion" if is_companion else "watcher"))
+        self.gate.hold = self.safe_point
         self.store = GpuStateStore(Path(settings.system) / STATE_NAME)
         self.meetings_dir = Path(meetings_dir) if meetings_dir is not None else Path(settings.system) / "meetings"
         self._detect = detect
@@ -1122,9 +1431,188 @@ class GpuService:
         self._freed = False
         # (label, action, default) items the companion puts at the top of the tray menu; `default` runs on click
         self.extra_menu: list[tuple[str, Callable[[], None], bool]] = []
+        self.reload(force=True)
+
+    def bind(self, manager: ModelManager) -> ModelManager:
+        """Connect a model manager to this service: the pause gate, the settings, and what to do when a model does
+        not fit. A manager without them would load past the memory limits, or fail without telling anyone."""
+        manager.gate, manager.perf, manager.refuse = self.gate, lambda: self.perf, self._memory_refused
+        return manager
+
+    # ---- Settings > Performance
+    def reload(self, force: bool = False) -> bool:
+        """Read the performance settings again when the .env file changed. `serve` and `watch` both do this
+        on every check, so a change on the settings screen reaches both within seconds."""
+        path = self.env_file or perf.env_file()
+        try:
+            stat = path.stat()
+            stamp = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            stamp = None
+        if not force and stamp == self._env_stamp:
+            return False
+        self._env_stamp = stamp
+        values = perf.read_env(path)
+        self.rules = rules_with_env(self._toml_rules, values)
+        self.perf = perf.perf_from_env(values)
+        return True
+
+    def card_mb(self) -> int | None:
+        """Total video memory, asked once (and again after a minute while nvidia-smi gave nothing)."""
+        now = time.monotonic()
+        if self._card is None or (self._card[1] is None and now - self._card[0] > 60):
+            self._card = (now, self.manager.vram_used_total()[1])
+        return self._card[1]
+
+    def idle_only(self) -> bool:
+        """Whether work waits for an idle PC: the setting, else on for the built-in engine on a small card."""
+        if self.perf.idle_only is not None:
+            return self.perf.idle_only
+        builtin = self.s.effective_mode == "local" and getattr(self.s, "local_engine", "lmstudio") == "builtin"
+        return perf.idle_by_default(builtin=builtin, vram_mb=self.card_mb() if builtin else None)
+
+    def idle_for(self) -> float | None:
+        """Seconds since the user last touched keyboard or mouse; None when this system cannot tell."""
+        now = time.monotonic()
+        if self._idle_read is None or now - self._idle_read[0] >= 2:
+            try:
+                value = self._idle()
+            except Exception:  # noqa: BLE001
+                log.debug("Idle check failed", exc_info=True)
+                value = None
+            self._idle_read = (now, value)
+        return self._idle_read[1]
+
+    def idle_wait(self, state: GpuState | None = None) -> bool:
+        """True while new work has to wait because the user is at the PC. Never when the system cannot tell."""
+        if not self.idle_only():
+            return False
+        if (state or self.store.load()).run_now:
+            return False
+        away = self.idle_for()
+        return away is not None and away < self.perf.idle_minutes * 60
+
+    def safe_point(self) -> None:
+        """Between two model requests (the work gate calls this before each one): nothing is half done here."""
+        if self.manager.managing:
+            self.manager.keep_floor()
+        self.hold_for_idle()
+
+    def hold_for_idle(self) -> None:
+        """When the user has come back the note waits at the safe point, with nothing lost; after a short
+        while it gives the card back, and when the PC is idle again it loads the model and goes on. A pause
+        (or "Run now") ends the wait at once."""
+        if not self.manager.managing or not self.idle_wait():
+            return
+        log.info("You are back at the PC: the note waits here until the PC is idle again.")
+        started, freed = self._clock(), False
+        while self.idle_wait():
+            if self.gate.cancel.is_set() or self._stop.is_set():
+                return                                    # the gate turns a pause into GpuInterrupted
+            if not freed and self._clock() - started >= HOLD_UNLOAD_SECONDS:
+                log.info("Still waiting: the chat model is unloaded so the card is free meanwhile.")
+                self.manager.unload_chat()
+                freed = True
+            self._sleep(2)
+        if freed:
+            while self.store.transcription_active() and not self.gate.cancel.is_set():
+                self._sleep(2)                            # Whisper took the card meanwhile; it goes first
+            self.manager.ensure_loaded()
+        log.info("The PC is idle again: the note goes on.")
+
+    def run_now(self) -> GpuState:
+        """What is waiting runs now, despite the idle rule or an automatic pause, until the queue is empty.
+        A pause by hand is not lifted: Resume does that."""
+        state = self.store.update(run_now=True, wait="")
+        self._run_now_idle_since = None
+        log.info("Run now: waiting work starts although the PC is in use.")
+        if state.paused and not state.manual:
+            self._auto_resume()
+        return self.store.load()
+
+    def _tend(self, now: float) -> None:
+        """End "Run now" once nothing is left to run, and say in the shared state why work is waiting."""
+        state = self.store.load()
+        if state.run_now:
+            busy = state.waiting > 0 or state.phase == "processing" or state.transcribing
+            if busy:
+                self._run_now_idle_since = None
+            elif self._run_now_idle_since is None:
+                self._run_now_idle_since = now
+            elif now - self._run_now_idle_since >= RUN_NOW_GRACE_SECONDS:
+                log.info("Run now is over: nothing is waiting.")
+                self._run_now_idle_since = None
+                state = self.store.update(run_now=False)
+        want = self._waits_for(state)
+        if state.wait != want:
+            self.store.update(wait=want)
+
+    def _waits_for(self, state: GpuState) -> str:
+        if state.paused or state.waiting <= 0:
+            return ""
+        ours = (state.phase == "processing" or state.transcribing or self.manager.in_use
+                or (state.chat_pid and pid_alive(state.chat_pid)))
+        if not ours and self.manager.managing and self._short_of_memory():     # with a model of ours loaded this
+            return "memory"                                                    # says nothing about other programs
+        return "idle" if self.idle_wait(state) else ""
+
+    # ---- memory guard
+    def _memory_job(self) -> str | None:
+        """The name of the running job while a model of ours is in use, for the guard."""
+        if not self.manager.in_use:
+            return None
+        return self.manager.job or ("speech to text" if self.manager.whisper_active else "a call note")
+
+    def _memory_hold(self, cause: str, *, detail: str = "", job: str = "", reading: guard.Reading | None = None,
+                     suggestion: str | None = None) -> None:
+        """Pause until the user resumes, unload, and say why. The pause is on disk, so it survives a restart."""
+        text = guard.note_text(
+            cause, job=job, detail=detail, reading=reading, model=str(self.s.llm_model or ""), suggestion=suggestion,
+            builtin=getattr(self.s, "local_engine", "lmstudio") == "builtin",
+            vram_floor_mb=self.manager.perf().floor_mb,
+            when=dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M"))
+        # the pause first: when the computer is about to freeze, everything after this line may come too late
+        try:
+            self.store.claim_pause(reason=guard.reason_text(cause), manual=True, until=None)
+        finally:
+            self.gate.trip()                  # the running job stops also when the pause could not be saved
+        note = Path(self.s.system) / guard.NOTE_NAME
+        try:
+            note.parent.mkdir(parents=True, exist_ok=True)
+            note.write_text(text, encoding="utf-8")
+        except OSError:
+            log.exception("Could not write %s", note)
+        log.warning("%s", guard.toast_text(cause))
+        show_toast(guard.toast_text(cause), open_path=str(note))
+        self._freed = False
+        self._free_once()
+        self._paint("paused")
+        try:
+            append_digest(self.vault, self.s.system, guard.reason_text(cause))
+        except Exception:  # noqa: BLE001
+            log.exception("Could not append the stop to the digest")
+
+    def _memory_stop(self, cause: str, reading: guard.Reading, job: str) -> None:
+        self._memory_hold(cause, job=job, reading=reading)
+
+    def _memory_refused(self, cause: str, why: str, reading: guard.Reading, suggestion: str | None) -> None:
+        self._memory_hold(cause, detail=why, job=self.manager.job, reading=reading, suggestion=suggestion)
+
+    def _check_last_run(self) -> None:
+        """A run file from a process that is gone: the last run was cut off while a model was loaded. When the
+        computer was short of memory then, or this is the second time in a row, the job is not started again."""
+        last = self.memory.run_file.cut_off()
+        if last is None:
+            return
+        log.warning("The last run was cut off while working on %s (%s).", last["job"] or "a call", last["read"])
+        if last["tight"] or last["again"]:
+            self._memory_hold("restart" if last["tight"] else "repeat", job=last["job"],
+                              detail=f"Last reading before that: {last['read']}")
 
     def start(self, *, tray: bool = False) -> None:
         activate(self.manager)
+        self._check_last_run()
+        self.memory.start()
         try:
             self.server_checked = bool(self.manager.startup_cleanup())
         except Exception:  # noqa: BLE001
@@ -1138,6 +1626,7 @@ class GpuService:
 
     def stop(self) -> None:
         self._stop.set()
+        self.memory.stop()
         try:
             self.manager.close()
         except Exception:  # noqa: BLE001
@@ -1166,7 +1655,18 @@ class GpuService:
             return state.reason or "paused"
         if meeting_active(self.meetings_dir, now=now):
             return "meeting"
+        if self.manager.managing and self._short_of_memory():
+            return "memory"
+        if state.chat_pid and state.chat_pid != os.getpid() and pid_alive(state.chat_pid):
+            return "note"                                 # the other engine process has the chat model on the card
+        if self.idle_wait(state):
+            return "idle"
         return None
+
+    def _short_of_memory(self) -> bool:
+        """Other programs already use the memory. Nothing of ours runs, so this only waits and tells nobody."""
+        reading = guard.read_memory()
+        return reading.ram_free is not None and reading.ram_free < guard.ram_floor_mb(reading.ram_total)
 
     def set_counts(self, *, inbox: int | None = None, recordings: int | None = None,
                    phase: str | None = None) -> None:
@@ -1188,14 +1688,14 @@ class GpuService:
             procs = list_processes()
             # Cheap check first: a known game process answers without asking nvidia-smi
             # (running nvidia-smi every few seconds during a game can itself cause hitches).
-            quick = detect_busy(procs, None, None, True, self.rules)
+            quick = detect_busy(procs, None, None, True, self.rules, for_pause=True)
             if quick is not None:
                 return quick
             foreground = foreground_window()
             foreground_vram = self.manager.vram_of(foreground.process) if foreground and foreground.process else None
             ours = self.manager.ours_loaded() or self.store.transcription_active()
             return detect_busy(procs, foreground, self.manager.other_vram_mb(),
-                               ours, self.rules, foreground_vram_mb=foreground_vram)
+                               ours, self.rules, foreground_vram_mb=foreground_vram, for_pause=True)
         except Exception:  # noqa: BLE001
             log.exception("GPU busy check failed")
             return None
@@ -1204,6 +1704,8 @@ class GpuService:
         now = time.time() if now is None else now
         if not self.is_companion and self.own_ui and _companion_running(self.s.system / "companion.lock"):
             self._drop_tray(announce=True)
+        self.reload()
+        self._tend(now)
         if self.store.clear_expired_hold(now):
             log.info("The one-hour GPU hold ended.")
             self.gate.clear()
@@ -1219,10 +1721,10 @@ class GpuService:
             self._free_once()
             self._paint("paused")
             return
-        hit = self.detect()
+        hit = None if state.run_now else self.detect()    # "Run now" overrides the rules, not a pause by hand
         if hit is not None:
             self._idle_since = None
-            self._pause(hit.paused_text(), manual=False, until=None)
+            self._pause(hit.paused_text(), manual=False, until=None, reason=hit.reason())
             return
         state = self.store.load()
         if state.paused and not state.manual:
@@ -1243,6 +1745,7 @@ class GpuService:
         until = None if hours is None else time.time() + hours * 3600
         reason = "until you resume" if hours is None else "for 1 hour"
         text = "Paused: GPU held until you resume" if hours is None else "Paused: GPU held for 1 hour"
+        self.store.update(run_now=False, wait="")
         self._pause(text, manual=True, until=until, reason=reason)
 
     def resume(self) -> None:
@@ -1273,7 +1776,7 @@ class GpuService:
         self._free_once()
         self._paint("paused")
         if changed:
-            self._announce(text)
+            self._announce(text, auto=not manual)
 
     def _free_once(self) -> None:
         """Unload the chat model once per pause, not on every poll."""
@@ -1293,11 +1796,14 @@ class GpuService:
         self._idle_since = None
         self.gate.clear()
         self._paint("idle")
-        self._announce(f"Resumed processing ({waiting} calls waiting)")
+        self._announce(f"Resumed processing ({waiting} calls waiting)", auto=True)
 
-    def _announce(self, text: str) -> None:
+    def _announce(self, text: str, *, auto: bool = False) -> None:
+        """Log and digest always. The notification only for what the user did by hand, unless they asked for
+        one on automatic pauses too: the usual cause is a game, the worst moment for a notification."""
         log.info("%s", text)
-        show_toast(text)
+        if not auto or self.perf.notify:
+            show_toast(text)
         try:
             append_digest(self.vault, self.s.system, text)
         except Exception:  # noqa: BLE001

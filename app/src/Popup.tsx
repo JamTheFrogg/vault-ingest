@@ -34,9 +34,11 @@ export function Popup() {
   const heard = useRef({ mic: 0, call: 0 });
   const root = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    engineInfo().then((info) => info.state === "ready" && setApi(new Api(info)));
+  // also when the stream breaks and when the popup is shown: this window outlives an engine restart
+  const connect = useCallback(() => {
+    engineInfo().then((info) => { if (info.state === "ready") setApi((old) => (old?.isFor(info) ? old : new Api(info))); }, () => {});
   }, []);
+  useEffect(connect, [connect]);
   const load = useCallback(async () => {
     if (!api) return;
     const [popup, clients] = await Promise.all([api.get<PopupData>("/popup"),
@@ -49,15 +51,17 @@ export function Popup() {
     const stream = api.events();
     const reload = () => { load().catch(() => {}); };
     stream.onopen = reload;
+    stream.onerror = connect;
     for (const name of EVENTS) stream.addEventListener(name, reload);
     const offShow = onShell<{ card?: boolean }>("popup-show", (p) => {
+      connect();
       reload();
       setIdleSince(Date.now());                // shown again: the buttons stay for another ten seconds
       if (p?.card) setCard(true);
     });
     const offRec = onShell("recorder", reload);
     return () => { stream.close(); offShow(); offRec(); };
-  }, [api, load]);
+  }, [api, load, connect]);
 
   const view = popupView(data, now);
   const recording = view.kind === "recording";

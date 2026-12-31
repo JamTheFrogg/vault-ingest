@@ -1,4 +1,5 @@
 // The Meetings list: every stage from a detected call to a finished note, built from /meetings and /status.
+import { pauseText } from "./performanceModel";
 
 export type Session = {
   id: string; app: string; window_title: string; start: string; end: string | null; duration: number;
@@ -16,7 +17,7 @@ export type Call = {
 export type MeetingsData = { calls: Call[]; sessions: Session[]; waiting: string[]; recordings?: RecordingRow[] };
 export type Job = { file: string; step: string; last_error: string };
 export type GpuState = { paused: boolean; reason: string; manual: boolean; until: number | null; phase: string;
-  inbox: number; recordings: number };
+  inbox: number; recordings: number; wait?: string; run_now?: boolean; load_note?: string };
 export type Status = { vault: string; mode: string; model: string; inbox: string[]; review: string[]; job: Job;
   gpu: GpuState; watcher: number | null };
 
@@ -87,7 +88,7 @@ export function buildRows(data: MeetingsData, status: Status | null, now: Date):
     const { client, date, title } = parseInboxName(file);
     const active = job?.file === file && job.step && job.step !== "failed";
     const line = active ? STEPS[job.step] ?? job.step
-      : gpu?.paused ? (gpu.manual ? "Paused by you" : `Paused${gpu.reason ? `: ${gpu.reason}` : ""}`) : "Waiting";
+      : gpu?.paused ? pauseText(gpu) : "Waiting";
     rows.push({ key: `inbox:${file}`, stage: active ? "working" : "waiting", date: date ?? today, client, title,
       line, file });
   }

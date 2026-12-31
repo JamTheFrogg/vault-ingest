@@ -1,5 +1,7 @@
 # Phase 0 checks
 
+> The `Phase 0 kit` workflow named below was retired. The engine folder is now built by the `Installers` workflow (and by `bash scripts/dev.sh build`); the recorder probe in `tools/recorder-probe` is no longer built by any workflow (`cargo build --release` in that folder builds it).
+
 Three checks on the Windows PC with the NVIDIA card, before the desktop app is built. Each takes under an hour once the downloads are done.
 
 | | Check | Answers |

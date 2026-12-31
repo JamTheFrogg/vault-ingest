@@ -1,6 +1,12 @@
+import contextlib
 import json
 import re
 import shutil
+import socket
+import socketserver
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -157,18 +163,91 @@ def fake_vector(text: str) -> list[float]:
     return vec + [0.1 * len([w for w in words if not any(w in g for g in CONCEPTS.values())]) ** 0.5 or 0.01]
 
 
+class StubServer(ThreadingHTTPServer):
+    """A local HTTP stub for the tests. Windows lets several sockets share a port when SO_REUSEADDR is set (which
+    `http.server` does), so a stub on port 0 could get a port another listener still holds and its connections
+    would be reset; there it binds exclusively. TCP_NODELAY: many small writes on Windows loopback otherwise wait
+    for delayed ACKs (Nagle), up to 200 ms each. Handlers should derive from `StubHandler`: like uvicorn and
+    llama-server they keep connections open, since on Windows a server-side close right after a response often
+    reaches the client as a reset and the response is lost. `server_close` also ends the open connections, so a
+    stub that is shut down is gone for clients that still hold one."""
+    allow_reuse_address = sys.platform != "win32"
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        self.connections: set[socket.socket] = set()
+        self.connections_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        socketserver.TCPServer.server_bind(self)     # without HTTPServer's reverse name lookup
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        with self.connections_lock:
+            self.connections.add(conn)
+        return conn, addr
+
+    def shutdown_request(self, request):
+        with self.connections_lock:
+            self.connections.discard(request)
+        super().shutdown_request(request)
+
+    def server_close(self):
+        super().server_close()
+        with self.connections_lock:
+            open_now, self.connections = list(self.connections), set()
+        for conn in open_now:                        # wakes handlers waiting for a next request: they see the end
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+
+
+class StubHandler(BaseHTTPRequestHandler):
+    """HTTP/1.1 with keep-alive, quiet. Every response must carry a Content-Length (or be chunked), and request
+    bodies must be read in full. An idle connection ends after `timeout` seconds."""
+    protocol_version = "HTTP/1.1"
+    timeout = 5
+
+    def log_message(self, *args):
+        pass
+
+    def drop_connection(self):
+        """End the connection on purpose, mid-response: send FIN, then wait for the client to give up and close
+        its side, so everything written so far reaches it whether its close comes back as an end or a reset."""
+        self.close_connection = True
+        self.wfile.flush()
+        with contextlib.suppress(OSError):
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.settimeout(self.timeout)
+            while self.connection.recv(65536):
+                pass
+
+
+@contextlib.contextmanager
+def stub_server(handler):
+    """A StubServer on a free port, serving in a thread, shut down and closed afterwards."""
+    server = StubServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
 @pytest.fixture
 def fake_embedder():
     """An OpenAI-compatible /v1/embeddings server on a free port; `.requests` counts the texts it embedded."""
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
+    class Handler(StubHandler):
         def do_GET(self):
             self.send_response(200 if self.path == "/health" else 404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_POST(self):
@@ -183,11 +262,7 @@ def fake_embedder():
             self.end_headers()
             self.wfile.write(body)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.requests = []
-    server.url = f"http://127.0.0.1:{server.server_address[1]}/v1"
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield server
-    server.shutdown()
-    server.server_close()
+    with stub_server(Handler) as server:
+        server.requests = []
+        server.url = f"http://127.0.0.1:{server.server_address[1]}/v1"
+        yield server

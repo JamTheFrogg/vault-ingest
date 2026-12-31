@@ -20,7 +20,7 @@ from .clients import meeting_key
 from .config import Settings, home
 from .desktop import AudioProbe, Window, expand_path, pick_os_value, proc_key
 from .gpu import GpuRules, rules_from_toml
-from .meeting_signals import MicConfig, MicUser, call_title, classify, mic_config_from_toml
+from .meeting_signals import MicConfig, MicUser, call_title, classify, is_call, mic_config_from_toml
 from .screenshots import ScreenshotWatcher
 from .sessions import Session, SessionStore, now_local, to_local
 from .vault import Vault
@@ -105,6 +105,7 @@ class CompanionConfig:
 # rewrites companion.toml, so its comments and custom rules survive).
 ENV_OVERRIDES = {"HOTKEY_POPUP": "picker_hotkey", "HOTKEY_SCREENSHOT": "hotkey", "HOTKEY_RECORD": "record_hotkey",
                  "HOTKEY_MARK": "mark_hotkey"}
+PHONE_ENV = {"PHONE_DEVICE_NAME": "phone_device_name", "PHONE_USB_ID": "phone_usb_id", "PHONE_FOLDER": "phone_folder"}
 
 
 def _compile(pattern: str | None, where: str) -> re.Pattern | None:
@@ -187,6 +188,11 @@ def load_config(path: str | Path | None = None) -> CompanionConfig:
         cfg.gpu = dataclasses.replace(cfg.gpu, hotkey=os.environ["HOTKEY_PAUSE"].strip())
     if os.getenv("RECORDINGS_FOLDER"):
         cfg.recordings_folder = expand_path(os.environ["RECORDINGS_FOLDER"])
+    for key, attr in PHONE_ENV.items():                   # the phone chosen on the desktop app's Import screen
+        if os.getenv(key):
+            setattr(cfg, attr, os.environ[key])
+    if os.getenv("PHONE_ENABLED"):
+        cfg.phone_enabled = os.environ["PHONE_ENABLED"] == "true" and desktop.IS_WINDOWS
     return cfg
 
 
@@ -203,7 +209,8 @@ def mic_match(cfg: MicConfig, users: Iterable[MicUser], windows: Iterable[Window
     """A call found through the microphone, named after the app's window (a WhatsApp call window carries the
     contact's name). Listed apps win over "any app"; the first user in a group wins."""
     windows = list(windows)
-    found = [(app, u) for u in users if (app := classify(cfg, u)) is not None]
+    found = [(app, u) for u in users
+             if (app := classify(cfg, u)) is not None and is_call(app, windows, u.exe)]
     if not found:
         return None
     found.sort(key=lambda pair: pair[0].app.startswith("Call ("))
@@ -453,9 +460,11 @@ class Companion:
     def tick(self, now: float, windows: list[Window]) -> list[Started | Ended]:
         self.last_windows = windows
         m = match_windows(self.cfg.rules, windows)
+        users: list[MicUser] = []
         if m is None and self.mic is not None:
             try:
-                m = mic_match(self.cfg.mic, self.mic(now), windows)
+                users = self.mic(now)
+                m = mic_match(self.cfg.mic, users, windows)
             except Exception:  # noqa: BLE001  the microphone check must never stop window detection
                 log.exception("Microphone check failed")
             if m is not None and self.cfg.mic.skip_while_gaming and self.gaming is not None:
@@ -473,8 +482,12 @@ class Companion:
                 else:
                     self._gaming_logged = None
         audible = False
-        if self.tracker.active is not None and m is None and self.cfg.audio_keeps_meeting_alive and self.audio:
-            audible = proc_key(self.tracker.active.window.process) in {proc_key(n) for n in self.audio()}
+        if self.tracker.active is not None and m is None:
+            # another tab is in front: the call goes on while its browser holds the microphone or plays audio
+            process = proc_key(self.tracker.active.window.process)
+            audible = process in {proc_key(u.exe) for u in users if u.exe}
+            if not audible and self.cfg.audio_keeps_meeting_alive and self.audio:
+                audible = process in {proc_key(n) for n in self.audio()}
         events = self.tracker.update(now, m, audible)
         for ev in events:
             if isinstance(ev, Started):
@@ -573,6 +586,59 @@ def _lock_owner_is_companion(pid: int, path: Path) -> bool:
 
 PICKER_RETRY_SECONDS = 30
 LM_RETRY_SECONDS = 30
+PHONE_REQUEST_FILE = "phone-import.request"      # in state/: `vault-ingest phone import` asks the companion
+
+
+def make_phone_monitor(s: Settings, cfg: CompanionConfig, get_window, meeting_map, toast):
+    """The USB phone importer with its client picker and list window (Windows).
+
+    `get_window` returns the client picker window once it is ready, otherwise None. The companion and
+    `vault-ingest phone import` both build the importer here, so they behave the same. Returns the monitor
+    (not started) and `on_result`, which takes what the picker answers for a phone recording."""
+    from .phone import BULK_PREFIX, PHONE_SKIP_LABEL, ImportLedger, PhoneMonitor, PickerNotReady, SeenCache
+    from .phone_list_ui import PhoneListUI
+    from .phone_mtp import ShellPhone
+    from .picker import apply_picker_result
+
+    def picker_status():
+        window = get_window()
+        if window is None or not getattr(window, "shown", False):
+            return False, None
+        return True, getattr(window.session, "app", None)
+
+    def ask_phone(rec, heading, _respond):
+        window = get_window()
+        if window is None:
+            raise PickerNotReady()
+        session = Session(id=rec.phone_path, app="Phone", window_title=rec.name, start=now_local(),
+                          call_title=Path(rec.name).stem)
+        log.info("Asking about %s", heading)
+        window.show(session, activate=True, skip_label=PHONE_SKIP_LABEL, heading=heading,
+                    title=Path(rec.name).stem, hide_record=True)
+
+    def make_client(action):
+        if meeting_map is None:
+            return None
+        return apply_picker_result(action, None, None, s, meeting_map)
+
+    state_dir = home() / "state"
+    list_ui = PhoneListUI(get_window)
+    monitor = PhoneMonitor(
+        ShellPhone(cfg.phone_device_name, cfg.phone_usb_id, cfg.phone_folder),
+        ImportLedger(state_dir / "phone_imports.json"),
+        s.inbox, s.review, s.system / "audio", s.clients, s.system / "ingest-log.json",
+        state_dir / "phone-tmp", settle_seconds=cfg.phone_settle_seconds,
+        toast=toast, ask=ask_phone, create_client=make_client, picker_status=picker_status,
+        bulk_ui=list_ui, seen=SeenCache(state_dir / "phone_seen.json"),
+        request_file=state_dir / PHONE_REQUEST_FILE)
+
+    def on_result(session, action) -> None:
+        if str(getattr(session, "id", "")).startswith(BULK_PREFIX):
+            list_ui.picked(session, action)             # a row of the list window
+        else:
+            monitor.on_action(action)                   # the one new recording
+
+    return monitor, on_result
 
 
 class PickerStartup:
@@ -698,6 +764,7 @@ def run_companion(s: Settings, cfg: CompanionConfig, hotkey: bool = True) -> int
     main_thread_window = None
     meeting_map = None
     phone_mon = None
+    phone_result = None
     if cfg.popup_enabled:
         from .clients import MeetingMap, load_clients
         from .picker import DecideLater, apply_picker_result
@@ -707,8 +774,8 @@ def run_companion(s: Settings, cfg: CompanionConfig, hotkey: bool = True) -> int
 
         def on_result(session, action):
             if session is not None and getattr(session, "app", None) == "Phone":
-                if phone_mon is not None:
-                    phone_mon.on_action(action)
+                if phone_result is not None:
+                    phone_result(session, action)
                 return
             if isinstance(action, DecideLater):
                 return
@@ -835,37 +902,10 @@ def run_companion(s: Settings, cfg: CompanionConfig, hotkey: bool = True) -> int
     if cfg.phone_enabled and not desktop.IS_WINDOWS:
         log.info("USB phone import is Windows-only; it is off here.")
     if cfg.phone_enabled and desktop.IS_WINDOWS:
-        from .phone import PHONE_SKIP_LABEL, ImportLedger, PhoneMonitor, PickerNotReady
-        from .phone_mtp import ShellPhone
+        def ready_picker():
+            return picker_startup.window if picker_startup is not None and picker_startup.ready else None
 
-        def picker_status():
-            window = picker_startup.window if picker_startup is not None and picker_startup.ready else None
-            if window is None or not getattr(window, "shown", False):
-                return False, None
-            return True, getattr(window.session, "app", None)
-
-        def ask_phone(rec, heading, _respond):
-            window = picker_startup.window if picker_startup is not None and picker_startup.ready else None
-            if window is None:
-                raise PickerNotReady()
-            session = Session(id=rec.phone_path, app="Phone", window_title=rec.name, start=now_local(),
-                              call_title=Path(rec.name).stem)
-            log.info("Asking about %s", heading)
-            window.show(session, activate=True, skip_label=PHONE_SKIP_LABEL, heading=heading,
-                        title=Path(rec.name).stem, hide_record=True)
-
-        def make_client(action):
-            if meeting_map is None:
-                return None
-            return apply_picker_result(action, None, None, s, meeting_map)
-
-        state_dir = home() / "state"
-        phone_mon = PhoneMonitor(
-            ShellPhone(cfg.phone_device_name, cfg.phone_usb_id, cfg.phone_folder),
-            ImportLedger(state_dir / "phone_imports.json"),
-            s.inbox, s.review, s.system / "audio", s.clients, s.system / "ingest-log.json",
-            state_dir / "phone-tmp", settle_seconds=cfg.phone_settle_seconds,
-            toast=show_toast, ask=ask_phone, create_client=make_client, picker_status=picker_status)
+        phone_mon, phone_result = make_phone_monitor(s, cfg, ready_picker, meeting_map, show_toast)
         phone_mon.start(cfg.phone_poll_seconds)
         log.info("Phone import watching %s (%s)", cfg.phone_device_name, cfg.phone_folder)
     next_export = 0.0

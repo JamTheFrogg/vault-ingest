@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
@@ -33,7 +33,9 @@ pub struct Launch {
 
 /// Which interpreter runs the engine: `VAULT_INGEST_ENGINE`, else the bundled `engine/` folder, else the repo's `.venv`.
 pub fn launch(override_python: Option<OsString>, resources: Option<&Path>, repo: &Path, parent_pid: u32) -> Launch {
-    let serve = ["-m", "vault_ingest", "serve", "--parent-pid"].map(String::from);
+    // `-X utf8`: the lines both ways are UTF-8 (paths with any letters). PYTHONUTF8 alone is not enough: the bundled
+    // interpreter runs with -I, which ignores PYTHON* variables, and Windows would use the ANSI code page.
+    let serve = ["-X", "utf8", "-m", "vault_ingest", "serve", "--parent-pid"].map(String::from);
     let mut args: Vec<String> = serve.into_iter().chain([parent_pid.to_string()]).collect();
     if let Some(python) = override_python.filter(|p| !p.is_empty()) {
         return Launch { python: python.into(), args, bundled: false };
@@ -56,14 +58,33 @@ pub fn parse_command(line: &str) -> Option<(String, serde_json::Value)> {
     let json_at = rest.find('{').unwrap_or(rest.len());
     let name = rest[..json_at].split_whitespace().collect::<Vec<_>>().join(" "); // `popup show`, `config`
     let json = rest[json_at..].trim();
-    let value = if json.is_empty() { serde_json::Value::Null } else { serde_json::from_str(json).ok()? };
+    let value = if json.is_empty() { serde_json::Value::Null } else { first_json(json)? };
     (!name.is_empty()).then_some((name, value))
 }
 
 /// The port from `@@ ready {"port": N}`; any other line is log text.
 pub fn parse_ready(line: &str) -> Option<u16> {
     let json = line.trim().strip_prefix("@@ ready ")?;
-    serde_json::from_str::<serde_json::Value>(json).ok()?.get("port")?.as_u64()?.try_into().ok()
+    first_json(json)?.get("port")?.as_u64()?.try_into().ok()
+}
+
+/// The JSON value a line starts with. Text after it is ignored: should another thread's log line land in the middle
+/// of a command (before its line break), the command still counts.
+fn first_json(text: &str) -> Option<serde_json::Value> {
+    serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>().next()?.ok()
+}
+
+/// Lines of a child's output. Bytes that are not UTF-8 are replaced, not an end of the stream: a reader that stopped
+/// would leave the pipe full and the engine blocked on its next print.
+fn lines_lossy(from: impl Read) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(from);
+    std::iter::from_fn(move || {
+        let mut buf = Vec::new();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string()),
+        }
+    })
 }
 
 fn new_token() -> String {
@@ -118,12 +139,14 @@ impl Engine {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
+                crate::log::line(format!("engine: could not start {}: {e}", launch.python.display()));
                 state.info = Some(Info::Stopped { error: format!("Could not start {}: {e}", launch.python.display()) });
                 changed.notify_all();
                 return;
             }
         };
         let (stdout, stderr, stdin) = (child.stdout.take().unwrap(), child.stderr.take().unwrap(), child.stdin.take());
+        crate::log::line(format!("engine: started {} {} (pid {})", launch.python.display(), launch.args.join(" "), child.id()));
         state.info = Some(Info::Starting);
         state.running = Some(Running { child, stdin });
         drop(state);
@@ -131,7 +154,7 @@ impl Engine {
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         let err_tail = tail.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            for line in lines_lossy(stderr) {
                 let mut lines = err_tail.lock().unwrap();
                 if lines.len() == STDERR_LINES {
                     lines.pop_front();
@@ -143,8 +166,9 @@ impl Engine {
         let handler = self.handler.clone();
         std::thread::spawn(move || {
             // stdout is read to the end: a full pipe would block the engine
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for line in lines_lossy(stdout) {
                 if let Some(port) = parse_ready(&line) {
+                    crate::log::line(format!("engine: ready on port {port}"));
                     let (lock, changed) = &*shared;
                     let mut state = lock.lock().unwrap();
                     if state.generation == generation {
@@ -169,6 +193,7 @@ impl Engine {
             let lines: Vec<String> = tail.lock().unwrap().iter().filter(|l| !l.trim().is_empty()).cloned().collect();
             let why = lines[lines.len().saturating_sub(3)..].join("\n");
             let code = code.and_then(|c| c.code()).map_or_else(|| "no exit code".into(), |n| format!("code {n}"));
+            crate::log::line(format!("engine: exited ({code}); last lines on stderr: {lines:?}"));
             state.info = Some(Info::Stopped {
                 error: if why.is_empty() { format!("It exited ({code}).") } else { format!("It exited ({code}): {why}") },
             });
@@ -240,6 +265,8 @@ mod tests {
         assert_eq!(parse_ready("2026-11-15 INFO @@ ready {\"port\": 1}"), None);
         assert_eq!(parse_ready("@@ ready {\"port\": 70000}"), None);
         assert_eq!(parse_ready("@@ ready not json"), None);
+        // a log line from another thread ran into the ready line before its line break
+        assert_eq!(parse_ready("@@ ready {\"port\": 51181}2026-11-15 10:00:00 INFO    Note index: 1 notes"), Some(51181));
         assert_eq!(parse_ready("@@ popup show {}"), None);
     }
 
@@ -256,13 +283,19 @@ mod tests {
     }
 
     #[test]
+    fn reads_lines_that_are_not_utf8() {
+        let got: Vec<String> = lines_lossy(&b"one\r\nt\xffo\n\nthree"[..]).collect();
+        assert_eq!(got, ["one", "t\u{fffd}o", "", "three"]);
+    }
+
+    #[test]
     fn picks_the_interpreter() {
         let tmp = std::env::temp_dir().join(format!("vi-launch-{}", std::process::id()));
         let (resources, repo) = (tmp.join("res"), tmp.join("repo"));
         let bundled = if cfg!(windows) { resources.join("engine/python.exe") } else { resources.join("engine/bin/python3") };
         let venv = if cfg!(windows) { repo.join(".venv/Scripts/python.exe") } else { repo.join(".venv/bin/python") };
         let serve = |extra: &[&str]| -> Vec<String> {
-            extra.iter().chain(&["-m", "vault_ingest", "serve", "--parent-pid", "7"]).map(|s| s.to_string()).collect()
+            extra.iter().chain(&["-X", "utf8", "-m", "vault_ingest", "serve", "--parent-pid", "7"]).map(|s| s.to_string()).collect()
         };
 
         let system = launch(None, Some(&resources), &repo, 7);

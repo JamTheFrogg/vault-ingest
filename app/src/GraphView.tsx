@@ -5,7 +5,7 @@ import ForceGraph2D, { type ForceGraphMethods, type LinkObject, type NodeObject 
 import type { Api } from "./engine";
 import { DEFAULT_SHOW, TYPE_LABEL, graphQuery, local, neighbours, radius, step, visible, type GraphData, type GraphNode, type Show } from "./graph";
 import { section } from "./note";
-import { fold } from "./palette";
+import { fold } from "./paletteModel";
 import { openExternal, obsidianUrl, useNote } from "./Reader";
 
 type Node = NodeObject<GraphNode>;

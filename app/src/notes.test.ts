@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { sortClients, type ClientRow } from "./Clients";
 import { DEFAULT_SHOW, graphQuery, local, radius, step, visible, type GraphData } from "./graph";
 import { section, splitTarget, wikiToMarkdown, withoutSections, type Link } from "./note";
-import { fold, groups, matches, parse, type Hit } from "./palette";
+import { fold, groups, matches, parse, type Hit } from "./paletteModel";
 import { plainLinks, uniqueLinks } from "./Reader";
 
 const link = (target: string, path: string | null, over: Partial<Link> = {}): Link =>

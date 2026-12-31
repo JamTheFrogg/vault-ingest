@@ -11,6 +11,10 @@ export type Item = {
 export type Hardware = {
   gpu: "nvidia" | "apple" | "none"; gpu_name: string | null; vram_mb: number | null; ram_mb: number | null;
   backend: string; whisper_device: string; recommend: string; reason: string; os: string;
+  /** The chat model the built-in engine uses unless another is picked; the 12B only on cards with more than 8 GB. */
+  builtin_default?: string; small_card?: boolean;
+  /** One plain sentence per model that is a poor fit for this computer. */
+  warnings?: Record<string, string>;
 };
 export type TestResult = {
   running?: boolean; ok?: boolean; engine?: Engine; model?: string | null; tokens_per_sec?: number | null;
@@ -151,3 +155,13 @@ export function downloadStatus(progress: Progress[]): string | null {
   const total = busy.reduce((s, p) => s + p.total, 0);
   return busy.some((p) => p.state === "waiting") ? "AI download waiting for the network" : `Downloading AI ${bytes(done)} of ${bytes(total)}`;
 }
+
+/** The default model and why, for the AI engine screen; null when the engine did not say. */
+export function defaultModelLine(hw: Hardware, titles: Record<string, string>): string | null {
+  const id = hw.builtin_default;
+  if (!id) return null;
+  return `Default on this computer: ${titles[id] ?? id}. ${hw.reason}`.trim();
+}
+
+/** The warning next to a model that does not suit this computer (the 12B on a card with 8 GB or less). */
+export const modelWarning = (hw: Hardware, id: string): string | null => hw.warnings?.[id] ?? null;

@@ -98,4 +98,4 @@ def test_move_never_overwrites(tmp_path: Path):
     (tmp_path / "Clients" / "b.txt").write_text("B")
     final = v.move(a, tmp_path / "Clients" / "b.txt")
     assert final.name == "b (2).txt"
-    assert (tmp_path / "Clients" / "b.txt").read_text() == "B"
+    assert (tmp_path / "Clients" / "b.txt").read_text(encoding="utf-8") == "B"

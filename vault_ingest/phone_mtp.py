@@ -10,12 +10,14 @@ import ctypes
 import datetime as dt
 import logging
 import os
+import re
 import shutil
 import time
 import uuid
 from pathlib import Path
 
 from .phone import PhoneRecording
+from .sessions import aware
 
 log = logging.getLogger("vault_ingest")
 
@@ -30,6 +32,8 @@ _CLIENT_FMT = "{204D9F0C-2292-4080-9F42-40664E70F859}"
 _OBJECT_FMT = "{EF6B490D-5CD8-437A-AFFC-DA8B60EE4A3C}"
 _RESOURCE_FMT = "{E81E79BE-34F0-41BF-B53F-F1A06AE87842}"
 _STGM_READ = 0
+
+_USB_IN_PATH = re.compile(r"usb#vid_([0-9a-f]{4})&pid_([0-9a-f]{4})", re.I)
 
 
 def usb_present(usb_id: str) -> bool:
@@ -66,13 +70,44 @@ def _local_mtime(value) -> dt.datetime:
         when = dt.datetime.fromisoformat(str(value).strip())
     if when.tzinfo is None:
         when = when.replace(tzinfo=dt.timezone.utc)
-    return when.astimezone()
+    return aware(when)
 
 
 def _call(obj, name: str):
     """comtypes exposes some Shell methods as properties that are already the result."""
     value = getattr(obj, name)
     return value() if callable(value) else value
+
+
+def usb_id_from_path(path: str) -> str:
+    """`USB\\VID_04E8&PID_6860` from the path Windows gives a portable device under This PC
+    (`...\\\\?\\usb#vid_04e8&pid_6860...`). Empty for a drive or anything that is not a USB device."""
+    match = _USB_IN_PATH.search(path or "")
+    return f"USB\\VID_{match.group(1).upper()}&PID_{match.group(2).upper()}" if match else ""
+
+
+def list_devices() -> list[dict]:
+    """Phones and other portable devices Windows shows under This PC right now: `{"name", "usb_id"}`.
+    A phone that is only charging is not among them."""
+    found = []
+    for item in _call(_shell().NameSpace(_THIS_PC), "Items"):
+        usb = usb_id_from_path(str(getattr(item, "Path", "") or ""))
+        name = str(item.Name or "")
+        if usb and name:
+            found.append({"name": name, "usb_id": usb})
+    return found
+
+
+def list_folders(device_name: str, parts: list[str]) -> list[str] | None:
+    """Names of the folders below `parts` on the device. None when the device or that folder is not there."""
+    phone = _child(_shell().NameSpace(_THIS_PC), device_name)
+    if phone is None:
+        return None
+    folder = _descend(_call(phone, "GetFolder"), parts)
+    if folder is None:
+        return None
+    return sorted((str(item.Name) for item in _call(folder, "Items") if getattr(item, "IsFolder", False)
+                   and str(item.Name or "") and not str(item.Name).startswith(".")), key=str.casefold)
 
 
 class ShellPhone:
@@ -83,23 +118,39 @@ class ShellPhone:
         self.usb_id = usb_id
         self.folder = folder
         self.parts = [part for part in folder.replace("\\", "/").split("/") if part]
+        self.last_access = "none"
 
     def usb_present(self) -> bool:
         return usb_present(self.usb_id)
 
-    def storage_readable(self) -> bool:
+    def access(self) -> str:
+        """How far the phone lets this PC in: `none` (not under This PC: charging only), `locked` (there, but it
+        shows no storage: the screen is locked), `no_folder` (the recordings folder is not there), `ready`."""
+        self.last_access = self._access()
+        return self.last_access
+
+    def _access(self) -> str:
         try:
             shell = _shell()
             phone = _child(shell.NameSpace(_THIS_PC), self.device_name)
             if phone is None:
-                return False
-            folder = _descend(_call(phone, "GetFolder"), self.parts)
+                return "none"
+            root = _call(phone, "GetFolder")
+            folder = _descend(root, self.parts)
+            if folder is None:
+                has_storage = any(True for _item in _call(root, "Items"))
         except Exception as exc:  # noqa: BLE001  an unreadable phone is the charging-only case
             log.warning("Could not open %s: %s", self.device_name, exc)
-            return False
-        if folder is None:
-            log.info("Phone %s is open but %s is not there", self.device_name, self.folder)
-        return folder is not None
+            return "none"
+        if folder is not None:
+            return "ready"
+        if not has_storage:
+            return "locked"
+        log.info("Phone %s is open but %s is not there", self.device_name, self.folder)
+        return "no_folder"
+
+    def storage_readable(self) -> bool:
+        return self.access() == "ready"
 
     def list_recordings(self) -> list[PhoneRecording]:
         shell = _shell()

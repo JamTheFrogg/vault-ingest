@@ -3,7 +3,9 @@
 import { CheckCircle, Microphone, WarningCircle } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { AiEngineSettings } from "./AiEngine";
+import { PerformanceSettings } from "./Performance";
 import { ConnectSettings } from "./ConnectTools";
+import { GeneralSettings } from "./General";
 import type { Api } from "./engine";
 import { LevelStrip } from "./Level";
 import { HEARD, micCheck, pushLevel } from "./recording";
@@ -45,6 +47,7 @@ export function comboFrom(e: { ctrlKey: boolean; altKey: boolean; shiftKey: bool
 }
 
 const SECTIONS = [
+  { id: "general", title: "General", meta: "Where your notes live, how the app starts, and where it keeps its own files." },
   { id: "recording", title: "Recording", meta: "These settings are kept on this computer." },
   { id: "ai", title: "AI engine", meta: "Which program writes the notes, and the models it needs on this computer." },
   { id: "connect", title: "Connect AI tools", meta: "Claude, Cursor and Codex can search, read and add to this vault through a small local server." },
@@ -73,7 +76,7 @@ export function Settings({ api }: { api: Api | null }) {
           <h1 className="page-title">{current.title}</h1>
           <p className="head-meta">{current.meta}</p>
         </header>
-        {section === "recording" ? <RecordingSettings api={api} /> : section === "ai" ? <AiEngineSettings api={api} />
+        {section === "general" ? <GeneralSettings api={api} /> : section === "recording" ? <RecordingSettings api={api} /> : section === "ai" ? <><AiEngineSettings api={api} /><PerformanceSettings api={api} /></>
           : <ConnectSettings api={api} />}
       </div>
     </div>
@@ -161,7 +164,7 @@ function RecordingSettings({ api }: { api: Api | null }) {
   );
 }
 
-function MicrophoneGroup({ choice, devices, communications, onChoose }: { choice: MicChoice; devices: Device[];
+export function MicrophoneGroup({ choice, devices, communications, onChoose }: { choice: MicChoice; devices: Device[];
   communications: boolean; onChoose: (c: MicChoice) => void }) {
   const [meters, setMeters] = useState<[Meter, Meter] | null>(null);
   const [levels, setLevels] = useState<{ mic: number[]; call: number[] }>({ mic: [], call: [] });

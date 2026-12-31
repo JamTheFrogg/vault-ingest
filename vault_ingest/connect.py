@@ -242,7 +242,8 @@ def check_server(want: dict, run: Callable = subprocess.run) -> str | None:
     """Start the server once the way the tools will (`--check`): None when it works, else what went wrong."""
     try:
         proc = run([want["command"], *want["args"], "--check"], env={**os.environ, **want["env"]},
-                   capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                   stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"The vault server did not start: {e}"
     if proc.returncode == 0:

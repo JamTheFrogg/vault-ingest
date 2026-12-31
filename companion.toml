@@ -73,15 +73,16 @@ settle_seconds = 30
 # ------------------------------------------------------------------ microphone
 # Any call is noticed through the microphone: which app is recording from it right now. Windows keeps that list
 # (Settings > Privacy & security > Microphone), Linux has it in PulseAudio/PipeWire (`pactl`), macOS 14.2+ in
-# CoreAudio. This catches WhatsApp, Viber, Discord and others that have no window rule, and a Meet call in a
-# background tab.
+# CoreAudio. This catches WhatsApp and Discord, which have no window rule.
+# The popup opens only for calls on the list: Google Meet, Zoom, Discord, WhatsApp and Teams, in the app or in a
+# browser. The list is the [[mic_apps]] blocks and the [[rules]] below. Everything else is ignored.
 [microphone]
 enabled = true
-# an app not listed under [[mic_apps]] that holds the microphone also counts, as "Call (<app>)"
-any_app = true
-# while a game is open (a window of a program in a Steam/Epic/GOG/Xbox folder), the microphone does not start a
-# meeting (game voice chat). A game's crash reporter or anti-cheat left running in the background does not count.
-skip_while_gaming = true
+# true: an app not listed under [[mic_apps]] that holds the microphone also counts, as "Call (<app>)"
+any_app = false
+# true: no popup for a call found through the microphone while a game is open, so Discord voice chat in a game
+# stays quiet, but so does a WhatsApp call. The game itself never opens the popup: it is not on the list.
+skip_while_gaming = false
 # held at least this long (a WhatsApp voice message is not a call)
 start_after_seconds = 15
 # Windows can leave an app marked as "using the microphone" after a crash; marks older than this are ignored
@@ -95,7 +96,8 @@ ignore = ['meetily', 'SoundRecorder', 'VoiceRecorder', 'obs(32|64)?\.exe', 'NVID
           'gnome-sound-recorder', 'audacity', 'speech-dispatcher', 'easyeffects']
 
 # `match`: regex on the package name / exe path. `processes`: whose window title names the call.
-# `title`: optional, a window title to prefer. The first matching entry wins.
+# `title`: optional, a window title to prefer. `title_required = true`: without a window with such a title it is
+# not a call. The first matching entry wins.
 [[mic_apps]]
 app = "WhatsApp"
 match = 'whatsapp'
@@ -114,48 +116,51 @@ processes = ["Zoom.exe", "zoom.us", "zoom"]
 title = 'meeting|webinar'
 
 [[mic_apps]]
-app = "Viber"
-match = 'viber'
-processes = ["Viber.exe"]
-
-[[mic_apps]]
 app = "Discord"
 match = 'discord'
 processes = ["Discord.exe"]
 
 [[mic_apps]]
-app = "Slack"
-match = 'slack'
-processes = ["slack.exe"]
-
-[[mic_apps]]
-app = "Signal"
-match = 'signal'
-processes = ["Signal.exe"]
-
-[[mic_apps]]
-app = "Telegram"
-match = 'telegram'
-processes = ["Telegram.exe", "telegram-desktop"]
-
-[[mic_apps]]
-app = "Messenger"
-match = 'messenger'
-processes = ["Messenger.exe"]
-
-[[mic_apps]]
-app = "Skype"
-match = 'skype'
-processes = ["Skype.exe", "skypeforlinux"]
-
-[[mic_apps]]
-# a call in a browser tab (Meet, Zoom web, Teams web, WhatsApp Web, Messenger...)
+# a call in a browser tab: the browser holds the microphone and the tab in front is one of these services, so
+# dictation or a voice recorder on some other page is not a call
 app = "Browser call"
 match = '[\\/](chrome|chromium|chromium-browser|msedge|microsoft-edge|brave|firefox|firefox-esr|opera|vivaldi|vivaldi-bin|arc)(\.exe)?$|(Google Chrome|Microsoft Edge|Brave Browser|Firefox|Opera|Vivaldi|Arc|Safari)\.app'
 processes = ["chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe",
              "Google Chrome", "Microsoft Edge", "Brave Browser", "Firefox", "Opera", "Vivaldi", "Arc", "Safari",
              "chromium", "chromium-browser", "microsoft-edge", "firefox-esr", "vivaldi-bin"]
-title = 'meet|zoom|teams|whatsapp|messenger|call|poziv|sastanak'
+title = '^Meet\b|\bgoogle meet\b|\bzoom\b|\bmicrosoft teams\b|\bwhatsapp\b|\bdiscord\b'
+title_required = true
+
+# Not on the list, so no popup. Remove the # in front of a block to add that app.
+# [[mic_apps]]
+# app = "Viber"
+# match = 'viber'
+# processes = ["Viber.exe"]
+#
+# [[mic_apps]]
+# app = "Slack"
+# match = 'slack'
+# processes = ["slack.exe"]
+#
+# [[mic_apps]]
+# app = "Signal"
+# match = 'signal'
+# processes = ["Signal.exe"]
+#
+# [[mic_apps]]
+# app = "Telegram"
+# match = 'telegram'
+# processes = ["Telegram.exe", "telegram-desktop"]
+#
+# [[mic_apps]]
+# app = "Messenger"
+# match = 'messenger'
+# processes = ["Messenger.exe"]
+#
+# [[mic_apps]]
+# app = "Skype"
+# match = 'skype'
+# processes = ["Skype.exe", "skypeforlinux"]
 
 # ------------------------------------------------------------------ window rules
 # A visible top-level window is a meeting when its process is in `processes` and
@@ -209,16 +214,13 @@ paths = [
   "\\Epic Games\\",
   "\\GOG Galaxy\\Games\\",
   "\\XboxGames\\",
+  # Unreal Engine games keep this ending wherever they are installed (SandFall-Win64-Shipping.exe)
+  "-Win64-Shipping.exe",
 ]
 names = ["ProjectZomboid64.exe"]
-# not games, though they run from a game's folder: crash reporters and anti-cheat services stay running after
-# the game is closed (leave out to use the built-in list)
-helpers = [
-  "crashpad_handler.exe", "UnityCrashHandler64.exe", "UnityCrashHandler32.exe", "CrashReportClient.exe",
-  "CrashReporter.exe", "CrashHandler.exe", "BugSplatHD64.exe", "EasyAntiCheat.exe", "EasyAntiCheat_EOS.exe",
-  "start_protected_game.exe", "BEService.exe", "BEService_x64.exe", "service.exe",
-  "steamerrorreporter.exe", "steamerrorreporter64.exe",
-]
+# more programs that are not games, though they run from a game's folder. Crash reporters, anti-cheat services and
+# Wallpaper Engine are already known and need no line here.
+helpers = []
 fullscreen_ignore = [
   "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe",
   "Zoom.exe", "ms-teams.exe", "Teams.exe", "meetily.exe",

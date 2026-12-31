@@ -15,6 +15,7 @@ from pathlib import Path
 import httpx
 
 from . import models
+from .config import LOCAL_NO_PROXY
 from .llama_server import LlamaServerManager
 
 log = logging.getLogger("vault_ingest")
@@ -94,12 +95,11 @@ class EmbeddingClient:
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         out: list[list[float]] = []
-        with httpx.Client(transport=self.transport, timeout=self.timeout) as client:
+        with httpx.Client(transport=self.transport, timeout=self.timeout, mounts=LOCAL_NO_PROXY) as client:
             for start in range(0, len(texts), BATCH):
                 batch = texts[start:start + BATCH]
                 try:
-                    r = client.post(f"{self.base_url}/embeddings", json={"model": self.model, "input": batch},
-                                    headers={"Authorization": f"Bearer {self.key}"} if self.key else {})
+                    r = self._post(client, batch)
                     r.raise_for_status()
                     data = sorted(r.json()["data"], key=lambda d: d.get("index", 0))
                     vectors = [d["embedding"] for d in data]
@@ -109,6 +109,17 @@ class EmbeddingClient:
                     raise EmbeddingUnavailable("The embedding server sent a wrong number of vectors.")
                 out += vectors
         return out
+
+    def _post(self, client: httpx.Client, batch: list[str]) -> httpx.Response:
+        """Once more when the connection was dropped before an answer (a kept-alive connection the server had
+        already closed, a reset on Windows): embedding the same texts twice is harmless."""
+        def post() -> httpx.Response:
+            return client.post(f"{self.base_url}/embeddings", json={"model": self.model, "input": batch},
+                               headers={"Authorization": f"Bearer {self.key}"} if self.key else {})
+        try:
+            return post()
+        except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError):
+            return post()
 
 
 # ------------------------------------------------------------------ the server

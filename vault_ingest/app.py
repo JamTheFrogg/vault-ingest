@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import connect, embeddings
+from . import connect, embeddings, guard
 from .cli import _client_names, _names, _read_job
 from .clients import MeetingMap, load_clients, meeting_key
 from .config import DEFAULT_ENV_FILE, Settings, home, set_env_key
@@ -103,6 +103,15 @@ ADDRESS = re.compile(r"https?://[A-Za-z0-9.\[\]:-]+(?::\d{1,5})?(?:/v1)?")
 COMBO = re.compile(r"(?:(?:ctrl|alt|shift|super|cmd|option)\+){1,3}[a-z0-9]", re.I)
 
 
+def _read_dict(path: Path) -> dict | None:
+    """A JSON object from a file; None when it is missing or damaged."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 class WatchChild:
     """`vault-ingest watch` as a child process, started again when it exits."""
 
@@ -133,15 +142,17 @@ class WatchChild:
             return
         log.info("Started watch (pid %s).", self.proc.pid)
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        """End the process. True when it was running, so it was this call that ended it."""
         proc, self.proc = self.proc, None
         if proc is None or proc.poll() is not None:
-            return
+            return False
         proc.terminate()
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
+        return True
 
 
 class Engine:
@@ -613,16 +624,15 @@ class Engine:
         for f in dataclasses.fields(fresh):
             setattr(self.s, f.name, getattr(fresh, f.name))
         if self.gpu is not None:
-            old, new = self.gpu.manager, make_manager(self.s, root=self.data_dir, catalogue=self.catalogue)
-            new.gate = old.gate
+            old = self.gpu.manager
+            new = self.gpu.bind(make_manager(self.s, root=self.data_dir, catalogue=self.catalogue))
             self.gpu.manager = new
             activate(new)
             try:
                 old.close()                       # e.g. stops the built-in server when LM Studio takes over
             except Exception:  # noqa: BLE001
                 log.exception("Could not unload the previous engine's model")
-        if self.watch is not None:
-            self.watch.stop()                     # the status loop starts it again, with the new settings
+        self._stop_watch()                        # the status loop starts it again, with the new settings
         self._ai_pending = False
         log.info("AI engine is now %s.", engine_name(self.s))
         self.events.publish("settings.changed", {"ai": engine_name(self.s)})
@@ -808,13 +818,17 @@ class Engine:
         self.companion.shots.prime()
         self.gpu = GpuService(self.s, self.cfg.gpu, self.vault, is_companion=True)
         self.gpu.start(tray=False)
-        if self.s.transcript_source == "whisper":
-            self.recordings = self._recording_queue()
+        # The app records itself, and only Whisper turns its two tracks into a transcript, so the queue always runs.
+        # Meetily is never started or read here. An imported install still set to TRANSCRIPT_SOURCE=meetily takes
+        # only the app's own recordings: Meetily's audio.mp4 folders were exported from its database already.
+        self.recordings = self._recording_queue()
         for name, target in (("engine-detect", lambda: self._detect(lister)), ("engine-status", self._status),
                              ("engine-notes", self._watch_notes), ("engine-embed", self._embed_loop)):
             thread = threading.Thread(target=target, name=name, daemon=True)
             thread.start()
             self._threads.append(thread)
+        if getattr(self, "importer", None) is not None:       # api_import: phone, folder and file import
+            self.importer.start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -823,21 +837,56 @@ class Engine:
         self.events.close()
         for thread in self._threads:
             thread.join(timeout=10)
-        if self.watch is not None:
-            self.watch.stop()
+        self._stop_watch()
         if self.gpu is not None:
             self.gpu.stop()
         if self.recordings is not None:
             self.recordings.stop()
         self.companion.stop()
+        if getattr(self, "importer", None) is not None:
+            self.importer.stop()
         if not os.getenv("EMBEDDING_BASE_URL"):
             self.embed_server.stop()
         if self._index is not None:
             self._index.close()
 
+    def _stop_watch(self) -> None:
+        """Ended by us, `watch` gets no chance to say that its run was over. Without this the next start would take
+        it for a crash in the middle of a note, and after the second one stop all work."""
+        if self.watch is not None and self.watch.stop():
+            guard.RunFile(self.s.system, "watcher").finish()
+
+    def _carry_recordings(self) -> None:
+        """After a change of the notes folder: recordings that the last folder has dealt with are not transcribed
+        again into this one. Which recordings are done is kept in each notes folder; the recordings stay put."""
+        last_path, name = self.data_dir / "state" / "recordings.json", "whisper-sources.json"
+        last = _read_dict(last_path) or {}
+        here, before = self.s.system / name, last.get("vault")
+        if isinstance(before, str) and before and Path(before) != self.s.vault_path:
+            old = _read_dict(Path(before) / self.s.system_dir / name) or {}
+            now = _read_dict(here) if here.is_file() else {}
+            if now is None:
+                return                            # unreadable: the queue says so, and waits until it is fixed
+            done = list(dict.fromkeys([*(now.get("done") or []), *(old.get("done") or [])]))
+            failed = {key: why for key, why in (old.get("failed") or {}).items() if key not in done}
+            if done or failed:
+                self.vault.write(here, json.dumps({**now, "done": done, "sources": now.get("sources") or {},
+                                                   "failed": {**failed, **(now.get("failed") or {})}},
+                                                  ensure_ascii=False, indent=2) + "\n")
+                log.info("The notes folder changed: %d recordings it already dealt with are not transcribed again.",
+                         len(done) + len(failed))
+        if before != str(self.s.vault_path):
+            last_path.parent.mkdir(parents=True, exist_ok=True)
+            last_path.write_text(json.dumps({"vault": str(self.s.vault_path)}, ensure_ascii=False) + "\n", encoding="utf-8")
+
     def _recording_queue(self):
         from .sessions import overlaps_skipped
         from .transcribe import RecordingQueue
+
+        try:
+            self._carry_recordings()
+        except (OSError, ValueError, AttributeError, TypeError):
+            log.exception("Could not carry the list of finished recordings over to this notes folder")
 
         def skip_recording(when: dt.datetime) -> bool:
             days = [(when.date() + dt.timedelta(days=offset)).isoformat() for offset in (-1, 0, 1)]
@@ -847,6 +896,10 @@ class Engine:
                                self.vault, self.s, self.cfg.audio_settle_seconds,
                                clients=lambda: _client_names(self.s), should_skip=skip_recording)
         queue.gpu = self.gpu
+        if self.s.transcript_source != "whisper":
+            queue.own_only = True
+            log.info("TRANSCRIPT_SOURCE=%s: the app transcribes its own recordings with Whisper; Meetily is not used.",
+                     self.s.transcript_source)
         queue.start()
         return queue
 

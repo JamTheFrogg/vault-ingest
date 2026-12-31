@@ -135,6 +135,7 @@ class MicApp:
     match: re.Pattern                 # searched in the app id (package name or exe path), case-insensitive
     processes: tuple[str, ...] = ()   # where to look for a window title to name the call
     title: re.Pattern | None = None   # prefer a window whose title matches this
+    title_required: bool = False      # without such a window it is not a call (a browser: some other page)
 
 
 @dataclass
@@ -178,9 +179,12 @@ def mic_config_from_toml(raw: dict | None, apps: Iterable[dict] | None) -> MicCo
         where = f"mic_apps {i} ({a.get('app', '?')})"
         if not a.get("app") or not a.get("match"):
             raise SystemExit(f"companion.toml: {where} needs `app` and `match`")
+        if a.get("title_required") and not a.get("title"):
+            raise SystemExit(f"companion.toml: {where} has `title_required` but no `title`")
         cfg.apps.append(MicApp(app=str(a["app"]), match=_re(a["match"], where),
                                processes=tuple(str(p).lower() for p in a.get("processes") or ()),
-                               title=_re(a.get("title"), where)))
+                               title=_re(a.get("title"), where),
+                               title_required=bool(a.get("title_required", False))))
     return cfg
 
 
@@ -237,6 +241,15 @@ def classify(cfg: MicConfig, user: MicUser) -> MicApp | None:
         return MicApp(app=f"Call ({name})", match=re.compile(re.escape(user.id), re.I),
                       processes=(exe,) if exe else ())
     return None
+
+
+def is_call(app: MicApp, windows: list, fallback_process: str = "") -> bool:
+    """False when `app` needs a window title that names a call service and none of its windows has one. Where
+    no window titles can be read at all (Wayland), the microphone alone decides."""
+    if not app.title_required or app.title is None or not windows:
+        return True
+    procs = {proc_key(p) for p in app.processes} or {proc_key(fallback_process)}
+    return any(proc_key(w.process) in procs and app.title.search(w.title) for w in windows)
 
 
 def call_title(app: MicApp, windows: list, fallback_process: str = "") -> tuple[str, object | None]:

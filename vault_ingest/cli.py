@@ -1,4 +1,5 @@
-"""Command line: vault-ingest run | watch | reprocess <path> | check | mode [cloud|local] | companion | serve | clients"""
+"""Command line: vault-ingest run | watch | reprocess <path> | check | mode [cloud|local] | companion | serve | clients
+| phone [list|import]"""
 from __future__ import annotations
 
 import argparse
@@ -198,7 +199,7 @@ def _read_job(path: Path) -> dict:
 def _probe_mcp() -> bool:
     try:
         import httpx
-        response = httpx.get("http://127.0.0.1:37842/health", timeout=2)
+        response = httpx.get("http://127.0.0.1:37842/health", timeout=2, trust_env=False)
         return response.status_code < 500
     except Exception:  # noqa: BLE001
         return False
@@ -601,6 +602,151 @@ def clients_cmd(args) -> int:
     return 0
 
 
+# ------------------------------------------------------------------ phone
+def phone_lines(candidates, device: str, folder: str) -> list[str]:
+    """Lines for `vault-ingest phone list`: one per recording, newest first, then the totals."""
+    from .phone import aware, format_length
+
+    count = len(candidates)
+    lines = [f"{device} · {folder} · {count} recording{'s' if count != 1 else ''}"]
+    if not candidates:
+        return lines
+    lines.append("")
+    name_width = max(len(cand.rec.name) for cand in candidates)
+    totals: dict[str, int] = {}
+    for cand in candidates:
+        totals[cand.status] = totals.get(cand.status, 0) + 1
+        when = aware(cand.rec.mtime).strftime("%Y-%m-%d %H:%M")
+        length = format_length(cand.length or cand.rec.duration) or "-"
+        extra = cand.vault_name or (cand.error if cand.status == "unreadable" else "")
+        lines.append(f"{when}  {length:>8}  {cand.rec.name:<{name_width}}  {cand.status:<12}{extra}".rstrip())
+    order = ("new", "in progress", "queued", "ingested", "skipped", "unreadable")
+    lines.append("")
+    lines.append(", ".join(f"{totals[key]} {key}" for key in order if totals.get(key)))
+    return lines
+
+
+def companion_running(s) -> bool:
+    """A companion process holds `_System/companion.lock` right now."""
+    pid = _read_pid(s.system / "companion.lock")
+    if not pid or pid == os.getpid() or not _pid_alive(pid):
+        return False
+    try:
+        import psutil
+        cmd = " ".join(psutil.Process(pid).cmdline()).lower()
+    except Exception:  # noqa: BLE001  alive but unreadable: asking it and waiting for the answer settles it
+        return True
+    # `serve` runs the companion too
+    return ("companion" in cmd or "serve" in cmd) and ("vault_ingest" in cmd or "vault-ingest" in cmd)
+
+
+def phone_cmd(args) -> int:
+    """`phone list` prints every recording with its status. `phone import` opens the list of new recordings."""
+    from . import desktop
+    from .watcher_meetings import load_config, make_phone_monitor
+
+    overrides = {"vault_path": args.vault} if getattr(args, "vault", None) else {}
+    s = load_settings(args.env, **overrides)
+    setup_logging(None, args.verbose)          # console only: these commands write nothing into _System
+    if not args.verbose:
+        for handler in log.handlers:           # keep the list readable; -v shows every step
+            handler.setLevel(logging.WARNING)
+    cfg = load_config(getattr(args, "config", None))
+    if not desktop.IS_WINDOWS:
+        print("USB phone import uses Windows' portable-device API, so it is not available on this system.")
+        return 1
+    if args.phone_cmd == "list":
+        def note(text: str) -> None:
+            print(text, file=sys.stderr)
+
+        monitor, _on_result = make_phone_monitor(s, cfg, lambda: None, None, note)
+
+        def second_look():
+            time.sleep(1.5)                    # a size that changed in between means "still being written"
+            return monitor.storage.list_recordings()
+
+        try:
+            found = monitor.statuses(recheck=second_look)
+        except RuntimeError as e:
+            print(e)
+            return 1
+        for line in phone_lines(found, cfg.phone_device_name, cfg.phone_folder):
+            print(line)
+        return 0
+    return _phone_import(s, cfg)
+
+
+def _phone_import(s, cfg) -> int:
+    from .config import home
+    from .phone import CHARGING_TOAST, NOT_CONNECTED_TOAST
+    from .phone_mtp import ShellPhone
+    from .watcher_meetings import PHONE_REQUEST_FILE
+
+    phone = ShellPhone(cfg.phone_device_name, cfg.phone_usb_id, cfg.phone_folder)
+    if not phone.usb_present():
+        print(NOT_CONNECTED_TOAST)
+        return 1
+    if not phone.storage_readable():
+        print(CHARGING_TOAST)
+        return 1
+    if not companion_running(s):
+        return _phone_import_here(s, cfg)
+    # the companion already owns the phone, the picker and the ledger: it opens the list
+    request = home() / "state" / PHONE_REQUEST_FILE
+    request.parent.mkdir(parents=True, exist_ok=True)
+    request.write_text("open\n", encoding="utf-8")
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if not request.exists():
+            print("The Meeting companion is opening the list of new recordings.")
+            return 0
+        time.sleep(0.5)
+    request.unlink(missing_ok=True)
+    print("The Meeting companion is running but did not answer within 20 seconds. If it is in the middle of "
+          "an import, try again in a moment. Otherwise restart it: it may still be running the version from "
+          "before this command existed, or [phone] enabled is false in companion.toml.")
+    return 1
+
+
+def _phone_import_here(s, cfg) -> int:
+    """No companion is running: open the picker and the list in this process until the import is done."""
+    from .clients import MeetingMap, load_clients
+    from .gpu import show_toast
+    from .picker_ui import PickerWindow
+    from .vault import Vault
+    from .watcher_meetings import make_phone_monitor
+
+    vault = Vault(s.vault_path, (s.inbox_dir, s.system_dir))
+    meeting_map = MeetingMap(s.system / "meeting-map.json", vault)
+    route: dict = {}
+
+    def on_result(session, action) -> None:
+        if "phone" in route and getattr(session, "app", None) == "Phone":
+            route["phone"](session, action)
+
+    def tell(text: str) -> None:
+        print(text)
+        show_toast(text)
+
+    window = PickerWindow(lambda: load_clients(s.clients), on_result, lambda _session: None, meeting_map)
+    monitor, route["phone"] = make_phone_monitor(s, cfg, lambda: window, meeting_map, tell)
+    monitor.request_file = None
+    monitor.request_import()
+    try:
+        while True:
+            monitor.tick_once()
+            if not monitor.active() and not monitor.ui.busy():
+                time.sleep(0.5)                # a window that was just asked for may not be up yet
+                if not monitor.active() and not monitor.ui.busy():
+                    break
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        window.close()
+    return 0
+
+
 def transcribe_cmd(args) -> int:
     """Transcribe one file, or compare languages on the first 5 minutes. Does not touch the inbox."""
     from .transcribe import build_initial_prompt, read_glossary
@@ -723,6 +869,13 @@ def main(argv: list[str] | None = None) -> int:
     tp.add_argument("--out", help="where to write the transcript (or the comparison markdown)")
     tp.add_argument("--compare", help="comma-separated language codes, first 5 minutes only, e.g. hr,bs")
 
+    ph = sub.add_parser("phone", help="recordings on the USB phone: list them, or open the import list")
+    ph_sub = ph.add_subparsers(dest="phone_cmd", required=True)
+    for name, help_ in (("list", "every recording with its status: new, queued, ingested, skipped, in progress"),
+                        ("import", "open the list of new recordings (the phone must be connected)")):
+        php = ph_sub.add_parser(name, help=help_)
+        php.add_argument("--config", help="path to companion.toml (default: the one next to this tool)")
+
     sub.add_parser("bench", help="time one chunk digest and report whether the model fits in dedicated VRAM")
     sub.add_parser("status", help="watcher, companion, MCP, LM Studio, inbox, and the current step")
 
@@ -755,6 +908,8 @@ def main(argv: list[str] | None = None) -> int:
         return pending_cmd(args)
     if args.cmd == "clients":
         return clients_cmd(args)
+    if args.cmd == "phone":
+        return phone_cmd(args)
     if args.cmd == "companion":
         from .watcher_meetings import main_companion
 

@@ -4,6 +4,7 @@ import type { Api } from "./engine";
 import { STEP_DETAIL, clock, hmsSeconds, length, type Row, type Session, type Status } from "./meetings";
 import { Swatch } from "./MeetingsList";
 import { bodyForDetail, partLinks, sections, type Note } from "./note";
+import { guardStop } from "./performanceModel";
 import { NoteMarkdown, NoteReader, NoteState, ObsidianButton, useNote } from "./Reader";
 
 /** `note`: a note opened from a link in this meeting, shown over it until Back. */
@@ -206,7 +207,7 @@ function PendingDetail({ row, api, status, colours, now, onOpen }: { row: Row; a
         {(row.stage === "waiting" || row.stage === "working") && (
           <>
             {row.stage === "waiting" && (gpu?.paused
-              ? <p className="pending-note tone-paused"><Pause size={16} weight="fill" aria-hidden />{row.line}. It starts when the pause ends.</p>
+              ? <p className="pending-note tone-paused"><Pause size={16} weight="fill" aria-hidden />{row.line}. {guardStop(gpu) ? "The recording is safe. Settings, AI engine says what to do; press Resume there." : "It starts when the pause ends."}</p>
               : <p className="pending-note">Waiting in the inbox. It is processed in turn.</p>)}
             <ol className="steps">
               {steps.map((label, i) => {

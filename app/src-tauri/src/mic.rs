@@ -312,7 +312,7 @@ pub struct Cpal {
 impl Default for Cpal {
     fn default() -> Self {
         let host = cpal::default_host();
-        eprintln!("audio: {:?} host", host.id()); // the one line that tells a support log which sound system is used
+        crate::log::line(format!("audio: {:?} host", host.id())); // the one line that tells a support log which sound system is used
         Cpal { host: Mutex::new(host) }
     }
 }

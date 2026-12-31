@@ -29,11 +29,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from . import api_gpu
+from . import api_setup
+from . import api_import
 from .app import Engine, ShellLink, open_engine
-from .cli import _names, _pid_alive, _read_job, _read_pid
+from .cli import _names, _read_job, _read_pid
+from .gpu import pid_alive as _pid_alive        # never os.kill: on Windows that ends the process it checks
 from .clients import load_clients, rank_clients
 from .picker import Select, Skip, apply_picker_result
-from .config import DEFAULT_ENV_FILE, PROJECT_DIR, home, load_settings, set_env_key
+from .config import DEFAULT_ENV_FILE, PROJECT_DIR, SetupNeeded, home, load_settings, set_env_key
 from .connect import ConnectError
 from .index import DEFAULT_GRAPH_TYPES, NOTE_TYPES
 from .vault import get_frontmatter, split_frontmatter
@@ -345,7 +349,10 @@ def make_app(engine: Engine, token: str) -> Starlette:
                 Route("/settings/ai/test", ai_test, methods=["POST"]),
                 Route("/clients", clients), Route("/notes", note), Route("/backlinks", backlinks),
                 Route("/search", search), Route("/graph", graph), Route("/events", events),
-                Route("/connect", connections), Route("/connect/{tool}", change_connection, methods=["POST"])],
+                Route("/connect", connections), Route("/connect/{tool}", change_connection, methods=["POST"]),
+                *api_gpu.routes(engine),
+                *api_setup.routes(engine),
+                *api_import.routes(engine)],
         # CORS only for the desktop app's own pages; the token is still required. The preflight carries no token,
         # so CORS sits in front of TokenAuth.
         middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1"]),
@@ -354,14 +361,17 @@ def make_app(engine: Engine, token: str) -> Starlette:
                     Middleware(TokenAuth, token=token)])
 
 
-def serve(engine: Engine, lister, token: str, *, show_token: bool, parent_pid: int | None = None) -> int:
+def serve(engine: Engine, lister, token: str, *, show_token: bool, parent_pid: int | None = None, app=None) -> int:
+    """`app`: the ASGI app to serve instead of `make_app(engine, token)` (first-run setup, `api_setup.FirstRun`)."""
     import uvicorn
 
     sock = socket.socket()
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):     # Windows: no other socket may bind this port while the API runs
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
     # no access log: a token passed as ?token= would end up in it
-    server = uvicorn.Server(uvicorn.Config(make_app(engine, token), log_config=None, access_log=False))
+    server = uvicorn.Server(uvicorn.Config(app or make_app(engine, token), log_config=None, access_log=False))
     api = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, name="api", daemon=True)
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
@@ -382,7 +392,7 @@ def serve(engine: Engine, lister, token: str, *, show_token: bool, parent_pid: i
             log.error("The API could not start.")
             return 1
         ready = {"port": port, "token": token} if show_token else {"port": port}
-        print(f"@@ ready {json.dumps(ready)}", flush=True)      # the token goes to stdout only, never to a log file
+        shell_line(f"@@ ready {json.dumps(ready)}")             # the token goes to stdout only, never to a log file
         engine.link.send("config", engine.shell_config())        # shortcuts, popup protection, the microphone
         log.info("API on http://127.0.0.1:%d. Ctrl+C to stop.", port)
         if parent_pid and sys.stdin is not None:
@@ -401,12 +411,19 @@ def serve(engine: Engine, lister, token: str, *, show_token: bool, parent_pid: i
     return 0
 
 
-def main_serve(args) -> int:
-    from .cli import setup_logging
-    from .watcher_meetings import DEFAULT_CONFIG, WindowLister, acquire_lock, load_config
+def shell_line(line: str) -> None:
+    """One line to the desktop app in a single write: print() writes the line break separately, and a log line from
+    another thread could land between the two."""
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
 
-    overrides = {"vault_path": args.vault} if getattr(args, "vault", None) else {}
-    s = load_settings(args.env, **overrides)
+
+def open_for(args, s) -> Engine | None:
+    """The engine for these settings, holding the vault's companion lock; None when another companion or `serve`
+    holds it. Shared by a normal start and by first-run setup, which gets here once a vault is chosen."""
+    from .cli import setup_logging
+    from .watcher_meetings import DEFAULT_CONFIG, acquire_lock, load_config
+
     setup_logging(s.system / "companion.log", args.verbose)
     if not DEFAULT_CONFIG.is_file() and home() != PROJECT_DIR:
         # first run in a new settings folder: a new install records into its own folder; an imported install
@@ -428,12 +445,32 @@ def main_serve(args) -> int:
     if args.verbose:
         watch_argv.append("-v")
     under_app = bool(args.parent_pid)
-    link = ShellLink(lambda line: print(line, flush=True)) if under_app else None
+    link = ShellLink(shell_line) if under_app else None
     engine = open_engine(s, cfg, watch_argv + ["watch", "--no-tray"], link=link, env_file=args.env or DEFAULT_ENV_FILE)
     if not acquire_lock(engine.vault, s.system / "companion.lock"):
         log.error("The meeting companion or another `serve` is already running (see %s).",
                   s.system / "companion.lock")
-        return 1
+        return None
+    return engine
+
+
+def main_serve(args) -> int:
+    from .watcher_meetings import WindowLister
+
+    if args.parent_pid:                           # the app reads and writes UTF-8, whatever the Windows code page
+        for stream in (sys.stdin, sys.stdout):    # before first-run setup too, which also talks to the app
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
     token = os.environ.get(TOKEN_ENV, "").strip()
+    overrides = {"vault_path": args.vault} if getattr(args, "vault", None) else {}
+    try:
+        s = load_settings(args.env, **overrides)
+    except SetupNeeded as why:
+        # no vault yet (a new install) or its folder is gone: answer first-run setup instead of exiting
+        first = api_setup.FirstRun(args, token or secrets.token_urlsafe(32), why)
+        return serve(first, WindowLister(), first.token, show_token=not token, parent_pid=args.parent_pid, app=first)
+    engine = open_for(args, s)
+    if engine is None:
+        return 1
     return serve(engine, WindowLister(), token or secrets.token_urlsafe(32), show_token=not token,
                  parent_pid=args.parent_pid)

@@ -4,7 +4,7 @@ import type { Embedding } from "./ai";
 import { useEffect, useRef, useState } from "react";
 import type { ClientRow } from "./Clients";
 import type { Api } from "./engine";
-import { flat, groups, meaningAvailable, parse, type Command, type Hit, type Item } from "./palette";
+import { flat, groups, meaningAvailable, parse, type Command, type Hit, type Item } from "./paletteModel";
 import { typeLabel } from "./Reader";
 
 type Props = { api: Api | null; initial: string; clients: ClientRow[]; commands: Command[]; recent: Hit[];

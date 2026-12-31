@@ -5,7 +5,7 @@ import type { Api } from "./engine";
 import type { GraphData, GraphNode } from "./graph";
 import { Swatch } from "./MeetingsList";
 import { section, withoutSections } from "./note";
-import { fold } from "./palette";
+import { fold } from "./paletteModel";
 import { NoteMarkdown, NoteState, ObsidianButton, useNote } from "./Reader";
 
 export type ClientRow = { name: string; aliases: string[]; contacts: string[]; meetings: number; last_meeting: string | null;

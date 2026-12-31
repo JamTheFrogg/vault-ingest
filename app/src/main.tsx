@@ -5,6 +5,15 @@ import { Popup } from "./Popup";
 import { SetupAiScreen } from "./AiEngine";
 import { isPopup } from "./shell";
 import "./styles.css";
+// bundled faces (plan/DESIGN-direction.md section 3), so the installed app looks right offline; all SIL OFL 1.1
+import "@fontsource/atkinson-hyperlegible-next/400.css";
+import "@fontsource/atkinson-hyperlegible-next/500.css";
+import "@fontsource/atkinson-hyperlegible-next/700.css";
+import "@fontsource/atkinson-hyperlegible-mono/400.css";
+import "@fontsource/atkinson-hyperlegible-mono/500.css";
+import "@fontsource/literata/400.css";
+import "@fontsource/literata/400-italic.css";
+import "@fontsource/literata/700.css";
 
 const popup = isPopup();
 // ?view=setup-ai: the AI step of first-run setup on its own, until the onboarding flow embeds it

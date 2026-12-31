@@ -23,7 +23,7 @@ from typing import Callable
 
 import httpx
 
-from .config import PROJECT_DIR
+from .config import LOCAL_NO_PROXY, PROJECT_DIR
 
 log = logging.getLogger("vault_ingest")
 CATALOGUE = PROJECT_DIR / "configs" / "models.json"
@@ -224,35 +224,57 @@ def _ram_mb() -> int | None:
 
 def hardware(cat: dict, *, nvidia_text: str | None = None, system: str | None = None, machine: str | None = None,
              ram_mb: int | None = None, smi: Callable[[], str | None] = _nvidia_smi) -> dict:
-    """What this computer has and what to use: NVIDIA (VRAM from nvidia-smi), Apple Silicon, else the processor."""
+    """What this computer has and what to use: NVIDIA (VRAM from nvidia-smi), Apple Silicon, else the processor.
+
+    `recommend` is the engine to offer first: a chat model's id, or `cloud` without a graphics card.
+    `builtin_default` is the chat model the built-in engine uses unless the user picks another: the standard
+    one on a card with more than 8 GB, the light one on a smaller card and on the processor. `warnings` maps a
+    model to one plain sentence shown next to it when it is a poor fit for this computer."""
     os_name = this_os(system)
     machine = (machine or platform.machine()).lower()
     ram_mb = ram_mb if ram_mb is not None else _ram_mb()
     gpus = parse_gpus(nvidia_text if nvidia_text is not None else smi())
     big, light = entry(cat, cat["default_chat"]), entry(cat, cat["light_chat"])
+    warnings: dict[str, str] = {}
+    small = False
     if gpus:
         name, vram = max(gpus, key=lambda g: g[1])
         fits = vram >= big.get("min_vram_mb", 0)
+        small = not fits
+        size = f"{vram / 1024:.0f} GB"
+        if fits:
+            reason = f"{name} with {size}: good enough for {big['title']}."
+        else:
+            reason = (f"{name} with {size}: {light['title']} is the default on cards with 8 GB or less. It leaves "
+                      "video memory for the desktop, so the computer stays usable while notes are written.")
+            warnings[big["id"]] = (f"On this {size} card {big['title']} does not fit next to the video memory that "
+                                   "stays free for the desktop. Part of it runs on the processor, so it is much "
+                                   f"slower. {light['title']} is the safe choice here.")
         hw = {"gpu": "nvidia", "gpu_name": name, "vram_mb": vram,
               "backend": "cuda" if os_name == "windows" else "vulkan", "whisper_device": "cuda",
-              "recommend": big["id"] if fits else light["id"],
-              "reason": (f"{name} with {vram / 1024:.0f} GB: {'good enough for' if fits else 'too small for'} "
-                         f"{big['title']}.")}
+              "recommend": big["id"] if fits else light["id"], "reason": reason}
     elif os_name == "macos" and machine in ("arm64", "aarch64"):
         fits = (ram_mb or 0) >= big.get("min_ram_mb", 0)
+        if not fits:
+            warnings[big["id"]] = (f"This Mac has {(ram_mb or 0) / 1024:.0f} GB of memory; {big['title']} needs "
+                                   f"{big.get('min_ram_mb', 0) / 1000:.0f} GB to run well.")
         hw = {"gpu": "apple", "gpu_name": "Apple Silicon", "vram_mb": None, "backend": "metal",
               "whisper_device": "cpu", "recommend": big["id"] if fits else light["id"],
               "reason": f"Apple Silicon with {(ram_mb or 0) / 1024:.0f} GB: "
                         f"{'good enough for' if fits else 'too little memory for'} {big['title']}."}
     else:
         # the honest default without a graphics card: the light model is slow there and writes weaker notes
+        fits = False
+        warnings[big["id"]] = (f"Without a graphics card {big['title']} runs on the processor and takes very long "
+                               f"for each note. {light['title']} is the one to use here.")
         hw = {"gpu": "none", "gpu_name": None, "vram_mb": None, "backend": "cpu", "whisper_device": "cpu",
               "recommend": "cloud",
               "reason": f"No graphics card found. {light['title']} runs on the processor, slowly; "
                         "the Claude API writes better notes."}
     if os.getenv("LLAMA_BACKEND"):              # e.g. vulkan for an AMD or Intel card, which this check cannot see
         hw["backend"] = os.environ["LLAMA_BACKEND"].strip().lower()
-    return {**hw, "os": os_name, "ram_mb": ram_mb}
+    return {**hw, "os": os_name, "ram_mb": ram_mb, "builtin_default": big["id"] if fits else light["id"],
+            "small_card": small, "warnings": warnings}
 
 
 def for_machine(cat: dict, hw: dict) -> list[dict]:
@@ -487,7 +509,7 @@ class Downloads:
         """Append the rest of the file to `part`. Returns the full length the server announced, if it did."""
         have = part.stat().st_size if part.is_file() else 0
         headers = {"Range": f"bytes={have}-"} if have else {}
-        with httpx.Client(transport=self.transport, follow_redirects=True,
+        with httpx.Client(transport=self.transport, follow_redirects=True, mounts=LOCAL_NO_PROXY,
                           timeout=httpx.Timeout(30.0, read=60.0)) as client:
             with client.stream("GET", f["url"], headers=headers) as r:
                 if r.status_code == 416 and have:

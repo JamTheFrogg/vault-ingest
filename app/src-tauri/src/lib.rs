@@ -1,4 +1,5 @@
 mod engine;
+mod log;
 mod mic;
 mod recorder;
 
@@ -31,10 +32,59 @@ struct Shell {
     mic: Mutex<Choice>,
 }
 
-impl Default for Shell {
-    fn default() -> Self {
-        Shell { backend: Arc::new(mic::Cpal::default()), recorder: Mutex::default(), preview: Mutex::default(),
-            shortcuts: Mutex::default(), mic: Mutex::default() }
+impl Shell {
+    fn new(backend: Arc<dyn Backend>) -> Self {
+        Shell { backend, recorder: Mutex::default(), preview: Mutex::default(), shortcuts: Mutex::default(),
+            mic: Mutex::default() }
+    }
+
+    /// `record start|stop|mark` from the engine, carried out; returns the recorder event to report back.
+    fn record_command(&self, name: &str, data: &Value) -> Option<(&'static str, Value)> {
+        match name {
+            "record start" => {
+                let folder = PathBuf::from(data["folder"].as_str().unwrap_or_default());
+                let choice: Choice = serde_json::from_value(data["mic"].clone()).unwrap_or_else(|_| self.mic.lock().unwrap().clone());
+                if folder.as_os_str().is_empty() {
+                    return Some(("error", json!({ "folder": folder, "message": "No folder to record into." })));
+                }
+                let mut slot = self.recorder.lock().unwrap();
+                if let Some(running) = slot.as_ref() {
+                    let message = format!("A recording is already running into {}.", running.folder().display());
+                    return Some(("error", json!({ "folder": folder, "message": message })));
+                }
+                match Recorder::start(self.backend.clone(), &folder, choice.clone()) {
+                    Ok(rec) => {
+                        *slot = Some(rec);
+                        log::line(format!("recording into {} (microphone: {choice:?})", folder.display()));
+                        Some(("recording", json!({ "folder": folder, "seconds": 0.0 })))
+                    }
+                    Err(e) => {
+                        log::line(format!("could not record into {}: {e}", folder.display()));
+                        Some(("error", json!({ "folder": folder, "message": e.to_string() })))
+                    }
+                }
+            }
+            "record stop" => {
+                let rec = self.recorder.lock().unwrap().take()?;
+                let folder = rec.folder().to_path_buf();
+                match rec.stop() {
+                    Ok(summary) => {
+                        log::line(format!("recording stopped: {summary:?}"));
+                        Some(("stopped", serde_json::to_value(summary).unwrap_or_default()))
+                    }
+                    Err(e) => {
+                        log::line(format!("recording into {} failed at stop: {e}", folder.display()));
+                        Some(("error", json!({ "folder": folder, "message": e.to_string() })))
+                    }
+                }
+            }
+            "record mark" => {
+                let slot = self.recorder.lock().unwrap();
+                let rec = slot.as_ref()?;
+                Some(("mark", json!({ "folder": rec.folder(), "at": rec.mark() })))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -130,13 +180,18 @@ fn mic_select(shell: State<'_, Shell>, choice: Choice) {
 fn popup_layout(app: AppHandle, height: f64, keyboard: bool) {
     let Some(popup) = app.get_webview_window("popup") else { return };
     let size = tauri::LogicalSize::new(POPUP_WIDTH, height);
-    // GTK keeps a non-resizable window at least as tall as it was: resizable only for the change, so the bar can fold
+    // GTK keeps a non-resizable window at least as tall as it was: resizable only for the change, so the bar can fold.
+    // Not on Windows: the window library does not know that `show_popup_quietly` showed the popup, and every change of
+    // such a flag makes it hide a window it takes for hidden (the popup would vanish when it folds during a call).
+    #[cfg(target_os = "linux")]
     let _ = popup.set_resizable(true);
     let _ = popup.set_size(size);
+    #[cfg(target_os = "linux")]
     let _ = popup.set_resizable(false);
     keep_on_screen(&popup, height);
     let _ = popup.set_focusable(keyboard);
     if keyboard {
+        let _ = popup.show(); // Windows: the window library must know the popup is visible, or it will not focus it
         let _ = popup.set_focus();
     }
 }
@@ -144,8 +199,36 @@ fn popup_layout(app: AppHandle, height: f64, keyboard: bool) {
 #[tauri::command]
 fn popup_hide(app: AppHandle) {
     if let Some(popup) = app.get_webview_window("popup") {
+        log::line("popup hidden");
         let _ = popup.set_focusable(false);
+        #[cfg(windows)]
+        win::show(&popup, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
         let _ = popup.hide();
+    }
+}
+
+/// Shows the popup without activating it, so the call window keeps the keyboard. Once a window exists, the window
+/// library shows it with `SW_SHOW`, which activates it even when it cannot be clicked into focus; on Windows the
+/// popup is shown with `SW_SHOWNOACTIVATE` instead.
+fn show_popup_quietly(popup: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    if win::show(popup, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE) {
+        return;
+    }
+    let _ = popup.show();
+}
+
+#[cfg(windows)]
+mod win {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SHOW_WINDOW_CMD};
+
+    /// `ShowWindowAsync` on the window's handle (this runs off the window's own thread).
+    pub fn show(window: &tauri::WebviewWindow, cmd: SHOW_WINDOW_CMD) -> bool {
+        let Ok(hwnd) = window.hwnd() else { return false };
+        // SAFETY: a live window handle from the window library; ShowWindowAsync only posts a message to it
+        let _ = unsafe { ShowWindowAsync(HWND(hwnd.0 as _), cmd) };
+        true
     }
 }
 
@@ -173,7 +256,9 @@ fn platform() -> Platform {
 }
 
 fn start_engine(app: &AppHandle, engine: &Engine) {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); // development: this checkout
+    // development: this checkout, as a plain path (no `\\?\` prefix on Windows, no `..` parts)
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = dunce::canonicalize(&repo).unwrap_or(repo);
     let resources = app.path().resource_dir().ok();
     let launch = engine::launch(std::env::var_os(engine::ENGINE_ENV), resources.as_deref(), &repo, std::process::id());
     if launch.bundled {
@@ -184,7 +269,7 @@ fn start_engine(app: &AppHandle, engine: &Engine) {
         }
         engine.start(launch, home.clone(), home);
     } else {
-        engine.start(launch, repo.canonicalize().ok(), None);
+        engine.start(launch, Some(repo), None);
     }
 }
 
@@ -251,45 +336,22 @@ fn on_engine(app: &AppHandle, name: &str, data: Value) {
             }
             let activate = data["activate"].as_bool().unwrap_or(false);
             let _ = popup.set_focusable(activate);
-            let _ = popup.show();
             if activate {
+                let _ = popup.show();
                 let _ = popup.set_focus();
+            } else {
+                show_popup_quietly(&popup);
             }
+            // Windows can give a hidden-then-shown window its taskbar button back: take it away again each time
+            let _ = popup.set_skip_taskbar(true);
+            log::line(if activate { "popup shown with the keyboard" } else { "popup shown without focus" });
             let _ = app.emit_to("popup", "popup-show", data);
         }
         "popup hide" => popup_hide(app.clone()),
-        "record start" => {
-            let folder = PathBuf::from(data["folder"].as_str().unwrap_or_default());
-            let choice = serde_json::from_value(data["mic"].clone()).unwrap_or_else(|_| shell.mic.lock().unwrap().clone());
-            let mut slot = shell.recorder.lock().unwrap();
-            if slot.is_some() || folder.as_os_str().is_empty() {
-                drop(slot);
-                return report(app, "error", json!({ "folder": folder, "message": "A recording is already running." }));
-            }
-            match Recorder::start(shell.backend.clone(), &folder, choice) {
-                Ok(rec) => {
-                    *slot = Some(rec);
-                    drop(slot);
-                    report(app, "recording", json!({ "folder": folder, "seconds": 0.0 }));
-                }
-                Err(e) => {
-                    drop(slot);
-                    report(app, "error", json!({ "folder": folder, "message": e.to_string() }));
-                }
-            }
-        }
-        "record stop" => {
-            let Some(rec) = shell.recorder.lock().unwrap().take() else { return };
-            let folder = rec.folder().to_path_buf();
-            match rec.stop() {
-                Ok(summary) => report(app, "stopped", serde_json::to_value(summary).unwrap_or_default()),
-                Err(e) => report(app, "error", json!({ "folder": folder, "message": e.to_string() })),
-            }
-        }
-        "record mark" => {
-            let marked = shell.recorder.lock().unwrap().as_ref().map(|r| (r.folder().to_path_buf(), r.mark()));
-            if let Some((folder, at)) = marked {
-                report(app, "mark", json!({ "folder": folder, "at": at }));
+        "main show" => show_main(app),
+        "record start" | "record stop" | "record mark" => {
+            if let Some((state, data)) = shell.record_command(name, &data) {
+                report(app, state, data);
             }
         }
         _ => {}
@@ -333,6 +395,9 @@ pub fn run() {
         // first: a second launch only brings the running window forward
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        // start at login: the app starts hidden in the tray (`--hidden`)
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .plugin(tauri_plugin_global_shortcut::Builder::new()
             .with_handler(|app, shortcut, event| {
                 if event.state() == ShortcutState::Pressed {
@@ -344,11 +409,22 @@ pub fn run() {
             })
             .build())
         .manage(Engine::default())
-        .manage(Shell::default())
         .invoke_handler(tauri::generate_handler![engine_info, restart_engine, recorder_live, mic_devices, mic_levels,
             mic_preview, mic_select, popup_layout, popup_hide, open_main, platform])
         .setup(|app| {
             let handle = app.handle();
+            if let Ok(dir) = handle.path().app_log_dir() {
+                log::init(&dir);
+            }
+            let hidden = std::env::args().any(|a| a == "--hidden");
+            log::line(format!("vault-ingest {} on {} starting{}", env!("CARGO_PKG_VERSION"), std::env::consts::OS,
+                if hidden { " in the tray (--hidden)" } else { "" }));
+            app.manage(Shell::new(Arc::new(mic::Cpal::default())));
+            // The main window is created hidden and without focus (tauri.conf.json), so start at login leaves the app in
+            // the tray. Without `focus: false` the web view takes the keyboard although nothing is on the screen.
+            if !hidden {
+                show_main(handle);
+            }
             // Created hidden, never focused on its own; it may take the keyboard only when the user opens the picker.
             WebviewWindowBuilder::new(handle, "popup", WebviewUrl::App("index.html".into()))
                 .title("vault-ingest call")
@@ -411,4 +487,95 @@ pub fn run() {
                 app.state::<Engine>().stop(); // also on log-off or when the OS ends the app
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mic::fake::{dev, FakeBackend};
+    use std::time::Duration;
+
+    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ok() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The "driver" of one fake device: audio into, or a failure of, the newest stream opened on it.
+    fn newest(backend: &FakeBackend, id: &str) -> mic::fake::Opened {
+        let opened = backend.opened.lock().unwrap();
+        let (i, d, e) = opened.iter().rev().find(|(i, _, _)| i == id).expect("not opened");
+        (i.clone(), d.clone(), e.clone())
+    }
+
+    fn feed(backend: &FakeBackend, id: &str, value: f32) {
+        let (_, data, _) = newest(backend, id);
+        (data.lock().unwrap())(48_000, 2, &vec![value; 9_600]); // 100 ms of 48 kHz stereo
+    }
+
+    fn peak(path: &Path) -> i16 {
+        hound::WavReader::open(path).unwrap().samples::<i16>().map(|s| s.unwrap().saturating_abs()).max().unwrap_or(0)
+    }
+
+    /// Record in the popup -> the engine's `record start` -> two WAV files; a second call, the default microphone
+    /// and the default output changing mid-recording, then Stop.
+    #[test]
+    fn records_both_tracks_from_the_engine_commands() {
+        let root = std::env::temp_dir().join(format!("vi-shell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("Müşteri görüşme").join("2026-12-20 10-00-00 Google Meet"); // spaces, non-ASCII
+        let backend = FakeBackend::with(vec![dev("array", "Microphone Array", true, false), dev("headset", "Headset", false, false)]);
+        *backend.output.lock().unwrap() = Some(dev("speakers", "Speakers", true, false));
+        let shell = Shell::new(backend.clone());
+
+        let start = json!({ "folder": folder, "mic": { "kind": "default" } });
+        assert_eq!(shell.record_command("record start", &start).unwrap().0, "recording");
+        wait_for("both streams", || { let o = backend.opens(); o.contains(&"array".into()) && o.contains(&"speakers".into()) });
+
+        // a second call starts during the recording: the engine asks again, the shell refuses, the first goes on
+        let second = root.join("second");
+        let (state, data) = shell.record_command("record start", &json!({ "folder": second })).unwrap();
+        assert_eq!(state, "error");
+        assert!(data["message"].as_str().unwrap().contains("already running") && !second.join("mic.wav").exists());
+
+        for _ in 0..3 {
+            feed(&backend, "array", 0.2);
+            feed(&backend, "speakers", 0.3);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // the headset becomes the default microphone; the array's stream is invalidated
+        *backend.mics.lock().unwrap() = vec![dev("array", "Microphone Array", false, false), dev("headset", "Headset", true, false)];
+        (newest(&backend, "array").2.lock().unwrap())(mic::Fault::Lost("StreamInvalidated".into()));
+        // the default output changes too (speakers to HDMI); the next device check moves the system track
+        *backend.output.lock().unwrap() = Some(dev("hdmi", "HDMI Audio", true, false));
+        wait_for("the new devices", || { let o = backend.opens(); o.contains(&"headset".into()) && o.contains(&"hdmi".into()) });
+        for _ in 0..3 {
+            feed(&backend, "headset", 0.25);
+            feed(&backend, "hdmi", 0.35);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (state, mark) = shell.record_command("record mark", &Value::Null).unwrap();
+        assert!(state == "mark" && mark["at"].as_f64().unwrap() > 0.5);
+
+        let (state, summary) = shell.record_command("record stop", &Value::Null).unwrap();
+        assert_eq!(state, "stopped");
+        assert_eq!(summary["samples"][0], summary["samples"][1]);
+        assert!(summary["seconds"].as_f64().unwrap() > 2.0);
+        let length = |n: &str| hound::WavReader::open(folder.join(n)).unwrap().duration();
+        assert_eq!(length("mic.wav"), length("system.wav"));
+        assert_eq!(u64::from(length("mic.wav")), summary["samples"][0].as_u64().unwrap());
+        assert!(peak(&folder.join("mic.wav")) > 1000 && peak(&folder.join("system.wav")) > 1000, "a track is silent");
+        let info: Value = serde_json::from_slice(&std::fs::read(folder.join(recorder::INFO_FILE)).unwrap()).unwrap();
+        assert_eq!((&info["finished"], &info["mic"], &info["system"]), (&json!(true), &json!("Headset"), &json!("HDMI Audio")));
+        assert_eq!(info["marks"].as_array().unwrap().len(), 1);
+
+        assert!(shell.record_command("record stop", &Value::Null).is_none()); // Stop twice: nothing to do
+        assert!(shell.record_command("record mark", &Value::Null).is_none());
+        // and the next call records again, into its own folder
+        assert_eq!(shell.record_command("record start", &json!({ "folder": second })).unwrap().0, "recording");
+        assert_eq!(shell.record_command("record stop", &Value::Null).unwrap().0, "stopped");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

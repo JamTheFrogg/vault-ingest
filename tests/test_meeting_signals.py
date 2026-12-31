@@ -39,7 +39,8 @@ def test_known_apps_are_named_and_meetily_is_ignored(cfg):
     assert classify(cfg.mic, WHATSAPP).app == "WhatsApp"
     assert classify(cfg.mic, CHROME).app == "Browser call"
     assert classify(cfg.mic, TEAMS).app == "Teams"
-    assert classify(cfg.mic, UNKNOWN).app == "Call (caller)"
+    assert classify(cfg.mic, UNKNOWN) is None
+    assert classify(dataclasses.replace(cfg.mic, any_app=True), UNKNOWN).app == "Call (caller)"
     watcher = MicWatcher(cfg.mic, reader=lambda: [MEETILY], clock=lambda: 0)
     assert watcher(0) == [] and watcher(100) == []
 
@@ -64,9 +65,51 @@ def test_whatsapp_call_is_named_after_the_contact_window(cfg):
     assert meeting_key("WhatsApp", "WhatsApp") is None
 
 
-def test_browser_call_does_not_take_an_unrelated_tab_title(cfg):
-    m = mic_match(cfg.mic, [CHROME], [Window(7, 70, "chrome.exe", "Inbox - Gmail - Google Chrome")])
-    assert m.app == "Browser call" and m.window.title == "Browser call" and m.window.process == "chrome.exe"
+def test_browser_call_is_named_after_the_call_tab(cfg):
+    m = mic_match(cfg.mic, [CHROME], [Window(7, 70, "chrome.exe", "Inbox - Gmail - Google Chrome"),
+                                      Window(8, 70, "chrome.exe", "WhatsApp - Google Chrome")])
+    assert m.app == "Browser call" and m.window.title == "WhatsApp - Google Chrome"
+
+
+@pytest.mark.parametrize("title", ["Meet - Weekly sync - Google Chrome", "WhatsApp - Google Chrome",
+                                   "(2) WhatsApp - Google Chrome", "Discord | #general | Team - Google Chrome",
+                                   "Weekly sync - Zoom - Google Chrome", "Chat | Microsoft Teams - Google Chrome"])
+def test_a_call_service_in_the_browser_counts(cfg, title):
+    assert mic_match(cfg.mic, [CHROME], [Window(7, 70, "chrome.exe", title)]) is not None
+
+
+@pytest.mark.parametrize("title", ["Inbox - Gmail - Google Chrome", "ChatGPT - Google Chrome", "Call me maybe - YouTube"])
+def test_the_microphone_on_another_page_is_not_a_call(cfg, title):
+    others = [Window(8, 80, "Discord.exe", "#general - Discord")]     # an open Discord window is not the browser's
+    assert mic_match(cfg.mic, [CHROME], [Window(7, 70, "chrome.exe", title), *others]) is None
+
+
+def test_browser_calls_still_count_where_titles_cannot_be_read(cfg):
+    assert mic_match(cfg.mic, [CHROME], []).app == "Browser call"    # Wayland
+
+
+def test_only_listed_apps_open_the_popup(cfg):
+    game = MicUser(r"C:\Games\Sandfall\Binaries\Win64\SandFall-Win64-Shipping.exe")
+    viber = MicUser(r"C:\Users\jane\AppData\Local\Viber\Viber.exe")
+    assert mic_match(cfg.mic, [UNKNOWN, game, viber], []) is None
+
+
+def test_a_browser_call_goes_on_in_a_background_tab_while_the_microphone_is_held(cfg, vault, settings):
+    system_vault = Vault(vault, ("00_Inbox", "_System"))
+    users, shown = [CHROME], []
+    c = Companion(settings, dataclasses.replace(cfg, screenshot_folder=vault / "nope"), system_vault,
+                  SessionStore(vault / "_System/meetings", system_vault), on_started=shown.append,
+                  mic=MicWatcher(cfg.mic, reader=lambda: users))
+    base = time.time()
+    for k in range(0, 10):
+        c.tick(base + 3 * k, [Window(7, 70, "chrome.exe", "WhatsApp - Google Chrome")])
+    for k in range(10, 60):                                   # Gmail in front for 150 s, the call goes on
+        c.tick(base + 3 * k, [Window(7, 70, "chrome.exe", "Inbox - Gmail - Google Chrome")])
+    assert len(shown) == 1 and c.session is shown[0]
+    users.clear()
+    for k in range(60, 90):
+        c.tick(base + 3 * k, [Window(7, 70, "chrome.exe", "Inbox - Gmail - Google Chrome")])
+    assert len(shown) == 1 and c.session is None
 
 
 def test_listed_apps_win_over_unknown_ones(cfg):
@@ -118,7 +161,9 @@ def test_people_are_cleaned():
     assert ScreenshotDescription(caption="x").people == []
 
 
-def test_microphone_does_not_start_a_meeting_while_a_game_runs(cfg, vault, settings):
+def test_skip_while_gaming_mutes_the_microphone_while_a_game_runs(cfg, vault, settings):
+    assert not cfg.mic.skip_while_gaming                      # off in the shipped file
+    cfg = dataclasses.replace(cfg, mic=dataclasses.replace(cfg.mic, skip_while_gaming=True))
     system_vault = Vault(vault, ("00_Inbox", "_System"))
     store = SessionStore(vault / "_System/meetings", system_vault)
     users, shown = [WHATSAPP], []

@@ -3,7 +3,7 @@ name = "vault-ingest"
 version = "0.1.0"
 description = "Turn call transcripts into chunked, searchable Obsidian notes for AI agents."
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "Faris Srnja" }]
 keywords = ["obsidian", "whisper", "meeting-notes", "transcription", "speech-to-text", "llm", "local-first"]
 dependencies = [
@@ -46,7 +46,7 @@ transcribe = [
 vault-ingest = "vault_ingest.cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]

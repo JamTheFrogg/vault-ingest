@@ -30,3 +30,7 @@ recordings/
 *.aac
 *.opus
 *.webm
+
+# developer helper (scripts/dev.sh)
+.devlogs/
+.devdata/

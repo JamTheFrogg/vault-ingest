@@ -1,0 +1,21 @@
+name: Installers
+
+# Builds the installers as workflow artifacts, so every state of the working branch can be installed and tried.
+# Run by hand: Actions > Installers > Run workflow. The files are under "Artifacts" on the run page.
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/desktop-app]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-packages.yml
+    with:
+      use_cache: true

@@ -24,7 +24,8 @@ def _transcribe(job: dict) -> dict:
     from .transcribe import Engine, _collect_segments, _segment_json, whisper_options
 
     path = Path(job["path"])
-    engine = Engine(job["model"], job.get("device") or "auto")
+    # `attempts`: the loads the parent allows, so the video memory kept free for the desktop is not taken
+    engine = Engine(job["model"], job.get("device") or "auto", job.get("attempts"))
     try:
         segments = _collect_segments(
             engine, path, job["language"], job.get("initial_prompt") or "",

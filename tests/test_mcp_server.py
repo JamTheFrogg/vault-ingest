@@ -127,26 +127,26 @@ def test_search_by_meaning_with_and_without_the_embedding_server(tools, vault, f
 def test_create_and_patch_by_heading_with_backups(tools, vault):
     assert one(tools, "note_create", {"path": "Clients/Acme/Work/2026-10-02 Plan", "content": "# Plan\n",
                                       "frontmatter": {"type": "work"}}) == "Created Clients/Acme/Work/2026-10-02 Plan.md"
-    assert (vault / "Clients/Acme/Work/2026-10-02 Plan.md").read_text() == "---\ntype: work\n---\n# Plan\n"
+    assert (vault / "Clients/Acme/Work/2026-10-02 Plan.md").read_text(encoding="utf-8") == "---\ntype: work\n---\n# Plan\n"
     error, text = run(tools, ("note_create", {"path": "Clients/Acme/Acme.md", "content": "gone"}))[0]
-    assert error and "already exists" in text and "Snapshot" in (vault / "Clients/Acme/Acme.md").read_text()
+    assert error and "already exists" in text and "Snapshot" in (vault / "Clients/Acme/Acme.md").read_text(encoding="utf-8")
     profile = vault / "Clients/Acme/Acme.md"
     one(tools, "note_patch", {"path": "Clients/Acme/Acme.md", "operation": "append", "target_type": "heading",
                               "target": "## Work Log", "content": "- 2026-10-02 — wrote the plan ([[Plan]])"})
-    text = profile.read_text()
+    text = profile.read_text(encoding="utf-8")
     assert "## Work Log\n- YYYY-MM-DD — what was done (link)\n- 2026-10-02 — wrote the plan ([[Plan]])\n" in text
     one(tools, "note_patch", {"path": "Clients/Acme/Acme.md", "operation": "prepend", "target_type": "heading",
                               "target": "Open Items", "content": "- [ ] Call back — me — Monday"})
-    assert "## Open Items\n- [ ] Call back — me — Monday\n- [ ] Send revised proposal" in profile.read_text()
+    assert "## Open Items\n- [ ] Call back — me — Monday\n- [ ] Send revised proposal" in profile.read_text(encoding="utf-8")
     one(tools, "note_patch", {"path": "Clients/Acme/Acme.md", "operation": "replace", "target_type": "heading",
                               "target": "Preferences & Watch-outs", "content": "Likes short emails."})
-    assert "## Preferences & Watch-outs\nLikes short emails.\n\n## Work Log" in profile.read_text()
+    assert "## Preferences & Watch-outs\nLikes short emails.\n\n## Work Log" in profile.read_text(encoding="utf-8")
     one(tools, "note_patch", {"path": "Clients/Acme/Acme.md", "operation": "replace", "target_type": "frontmatter",
                               "target": "status", "content": "paused"})
-    assert "status: paused\n" in profile.read_text()
+    assert "status: paused\n" in profile.read_text(encoding="utf-8")
     backups = sorted((vault / "_System/backups").iterdir())
     assert len(backups) == 4 and all(b.name.startswith("Acme ") for b in backups)
-    assert "Likes short emails" not in backups[0].read_text()         # the version before the first patch
+    assert "Likes short emails" not in backups[0].read_text(encoding="utf-8")         # the version before the first patch
     error, text = run(tools, ("note_patch", {"path": "Clients/Acme/Acme.md", "operation": "append",
                                              "target_type": "heading", "target": "Nope", "content": "x"}))[0]
     assert error and "No heading 'Nope'" in text and "Work Log" in text
@@ -158,14 +158,14 @@ def test_write_and_frontmatter_keep_a_backup(tools, vault):
     note = vault / "Personal/diary.md"
     assert "(the old version is in _System/backups)" in one(tools, "note_write", {"path": "Personal/diary.md",
                                                                                    "content": "# Diary\n"})
-    assert note.read_text() == "# Diary\n" and [b.read_text() for b in (vault / "_System/backups").iterdir()] == ["private"]
+    assert note.read_text(encoding="utf-8") == "# Diary\n" and [b.read_text(encoding="utf-8") for b in (vault / "_System/backups").iterdir()] == ["private"]
     error, text = run(tools, ("note_write", {"path": "Personal/new.md", "content": "x"}))[0]
     assert error and "There is no note" in text and not (vault / "Personal/new.md").exists()
     one(tools, "frontmatter", {"action": "set", "path": "Personal/diary.md", "key": "tags", "value": ["a", "b"]})
     assert json.loads(one(tools, "frontmatter", {"action": "get", "path": "Personal/diary.md"})) == {"tags": ["a", "b"]}
     one(tools, "frontmatter", {"action": "remove", "path": "Personal/diary.md", "key": "tags"})
     assert json.loads(one(tools, "frontmatter", {"action": "get", "path": "Personal/diary.md"})) is None
-    assert note.read_text() == "# Diary\n"
+    assert note.read_text(encoding="utf-8") == "# Diary\n"
     error, text = run(tools, ("frontmatter", {"action": "set", "path": "Personal/diary.md", "key": "a: b", "value": 1}))[0]
     assert error and "not a frontmatter key" in text
 
@@ -179,7 +179,7 @@ def test_paths_outside_the_vault_or_in_closed_folders_are_refused(tools, vault, 
                   ("note_patch", {"path": path, "operation": "append", "target_type": "heading", "target": "A",
                                   "content": "x"}))
     assert all(error for error, _text in results), results
-    assert not (vault.parent / "outside.md").exists() and (vault / "00_Inbox/waiting.md").read_text() == "not yet"
+    assert not (vault.parent / "outside.md").exists() and (vault / "00_Inbox/waiting.md").read_text(encoding="utf-8") == "not yet"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need extra rights on Windows")

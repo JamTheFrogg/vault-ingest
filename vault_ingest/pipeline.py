@@ -135,7 +135,7 @@ GENERIC_TITLE_WORDS = {
 
 def created_stamp(path: Path) -> tuple[str, str]:
     """Local date and HH:MM from the file's creation time."""
-    local = dt.datetime.fromtimestamp(created_ts(path.stat())).astimezone()
+    local = dt.datetime.fromtimestamp(created_ts(path.stat()), dt.timezone.utc).astimezone()
     return local.date().isoformat(), local.strftime("%H:%M")
 
 
@@ -506,7 +506,7 @@ class Pipeline:
         self.current_file: str | None = None
         self.step: str | None = None
         self.last_error = ""
-        self._claimed: set[str] = set()
+        self._claimed: dict[str, Path] = {}       # digest -> the file this process works on, or has worked on
 
     # ================================================================ helpers
     @property
@@ -610,7 +610,9 @@ class Pipeline:
         cached = self._cached_transcript(digest)
         if cached is not None and cached.name != own:
             return f"Already transcribed as {self.vault.rel(cached)} (same recording)."
-        if digest in self._claimed:
+        other = self._claimed.get(digest)
+        # the same file again is not a copy: it was paused, or waited for the model, and is tried once more
+        if other is not None and other != path and other.is_file():
             return "Another copy of this recording is already queued."
         return None
 
@@ -1214,10 +1216,12 @@ class Pipeline:
                 extra = " Use `vault-ingest reprocess` to redo it." if self.registry.get(digest) else ""
                 self.send_to_review(path, reason + extra)
                 return Result(path, "skipped", message=reason)
-            self._claimed.add(digest)
+            self._claimed[digest] = path
         if not self.dry_run and reprocess is None:
             self._toast(f"Processing started: {path.name}")
 
+        if self.models is not None:
+            self.models.job = path.name
         is_audio = path.suffix.lower() in AUDIO_EXTENSIONS
         transcript_text = ""
         audio_source = reprocess.get("audio_source") if reprocess else None

@@ -3,7 +3,7 @@
 import { ArrowClockwise, CheckCircle, DownloadSimple, Pause, Play, Waveform, WarningCircle } from "@phosphor-icons/react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
-  ADDRESSES, applyProgress, bytes, itemAction, itemLine, machine, meaningLine, missing, needed, overall, testLine,
+  ADDRESSES, applyProgress, bytes, defaultModelLine, itemAction, itemLine, machine, meaningLine, missing, modelWarning, needed, overall, testLine,
   type AiSettings, type Embedding, type Engine, type Item, type Progress, type TestResult,
 } from "./ai";
 import { Api, engineInfo } from "./engine";
@@ -151,6 +151,10 @@ function EngineChoices({ ai, onChange }: { ai: AiSettings; onChange: (c: AiChang
                     {chats.map((c) => <option key={c.id} value={c.id}>{c.title} · {bytes(c.size)}{c.id === ai.hardware.recommend ? " · suits this computer" : ""}</option>)}
                   </select></label>
               )}
+              {e.id === "builtin" && (
+                <p className={`choice-note${modelWarning(ai.hardware, ai.model) ? " tone-failed" : ""}`}>
+                  {modelWarning(ai.hardware, ai.model) ?? defaultModelLine(ai.hardware, Object.fromEntries(chats.map((c) => [c.id, c.title])))}</p>
+              )}
               {(e.id === "lmstudio" || e.id === "ollama") && (
                 <label className="field"><span>Address</span>
                   <input className="input" value={address[e.id]} spellCheck={false}
@@ -221,8 +225,8 @@ function RowAction({ action, onClick }: { action: NonNullable<ReturnType<typeof 
 
 // ------------------------------------------------------------------ first-run setup, step 3
 /** The AI step of first-run setup as a screen of its own; the onboarding flow puts it after the sound check. */
-export function AiSetup({ api, step = [3, 3], onBack, onFinish }: { api: Api | null; step?: [number, number];
-  onBack?: () => void; onFinish: () => void }) {
+export function AiSetup({ api, step = [3, 3], onBack, onFinish, saveLabel = "Finish", doneLabel = "Open vault-ingest" }: {
+  api: Api | null; step?: [number, number]; onBack?: () => void; onFinish: () => void; saveLabel?: string; doneLabel?: string }) {
   const { ai, error, change, download } = useAi(api);
   const [choice, setChoice] = useState<"builtin" | "other" | null>(null);
   const [other, setOther] = useState<Exclude<Engine, "builtin">>("cloud");
@@ -285,6 +289,7 @@ export function AiSetup({ api, step = [3, 3], onBack, onFinish }: { api: Api | n
                   {ai.items.filter((i) => i.kind === "chat").map((c) => <option key={c.id} value={c.id}>
                     {c.title} · {bytes(c.size)}{c.id === hw.recommend ? " · suits this computer" : ""}</option>)}
                 </select></label>
+              {modelWarning(hw, chosen) && <p className="choice-note tone-failed">{modelWarning(hw, chosen)}</p>}
               <p className="choice-note">You can start using the app while it downloads.</p>
             </div>
           )}
@@ -318,9 +323,11 @@ export function AiSetup({ api, step = [3, 3], onBack, onFinish }: { api: Api | n
       )}
       <footer className="setup-foot">
         {onBack && !started && <button className="link-button" onClick={onBack}>Back</button>}
-        {started ? <button className="button primary" onClick={onFinish}>Open vault-ingest</button>
+        {started ? <button className="button primary" onClick={onFinish}>{doneLabel}</button>
           : <button className="button primary" onClick={finish}
-            disabled={(pick === "builtin" && short) || (engine === "cloud" && !key.trim() && !ai.key_hint)}>Finish</button>}
+            disabled={(pick === "builtin" && short) || (engine === "cloud" && !key.trim() && !ai.key_hint)}>
+            {/* nothing downloads without a button that says how much */}
+            {missing(want) > 0 ? <><DownloadSimple size={16} aria-hidden />Download {bytes(missing(want))}</> : saveLabel}</button>}
       </footer>
     </section>
   );

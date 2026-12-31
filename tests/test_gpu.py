@@ -83,7 +83,9 @@ def test_load_before_llm_stage_and_unload_when_the_queue_is_empty(vault, monkeyp
     rows = lambda: [chat("not-loaded"), embed()]
     mgr = make_manager(local(vault), calls, rows)
     assert mgr.ensure_loaded() == "qwen3-14b"
-    assert commands(calls) == [["load", "qwen3-14b", "--gpu", "max", "--context-length", "8192", "--parallel", "1"]]
+    # this card does not say how large it is, so LM Studio decides how much of the model goes on it
+    load = ["load", "qwen3-14b", "--context-length", "8192", "--parallel", "1"]
+    assert commands(calls) == [["ls", "--json"], load]
     assert "Dedicated VRAM before load: 800 MB" in caplog.text
     assert "GPU processes before load: none" in caplog.text
     assert "Embedding text-embedding-bge-m3 is on CPU." in caplog.text
@@ -91,7 +93,7 @@ def test_load_before_llm_stage_and_unload_when_the_queue_is_empty(vault, monkeyp
     assert registered, "unload is registered for process exit"
 
     finish_chat(mgr, more_waiting=True, interrupted=False)
-    assert commands(calls) == [["load", "qwen3-14b", "--gpu", "max", "--context-length", "8192", "--parallel", "1"]]
+    assert commands(calls) == [["ls", "--json"], load]
     assert mgr.ensure_loaded() == "qwen3-14b"          # still loaded; not loaded a second time
 
     finish_chat(mgr, more_waiting=False, interrupted=False)
@@ -422,11 +424,11 @@ def test_a_dead_transcribing_pid_does_not_block(vault):
     assert store.load().transcribing is False
 
 
-def test_startup_cleanup_retries_until_the_server_answers(vault):
+def test_startup_cleanup_retries_until_the_server_answers(vault, caplog):
     calls = []
     mgr = make_manager(local(vault), calls, lambda: [chat("not-loaded")])
     reachable = {"up": False}
-    mgr.server_reachable = lambda timeout=3: reachable["up"]
+    mgr.server_reachable = lambda timeout=3, quiet=False: reachable["up"]
     svc = GpuService(local(vault), GpuRules(), Vault(vault, ("00_Inbox", "_System", "Clients")),
                      meetings_dir=vault / "_System" / "no-meetings")
     svc.manager = mgr
@@ -439,12 +441,14 @@ def test_startup_cleanup_retries_until_the_server_answers(vault):
         return real()
 
     mgr.startup_cleanup = wrapped
+    caplog.set_level(logging.INFO)
     assert svc.retry_startup_cleanup() is False
-    assert hits["n"] == 1
+    assert svc.retry_startup_cleanup() is False                     # asked again, but the log says it once
+    assert hits["n"] == 2 and caplog.text.count("LM Studio is not reachable") == 1
     reachable["up"] = True
     assert svc.retry_startup_cleanup() is True
     assert svc.retry_startup_cleanup() is True
-    assert hits["n"] == 2
+    assert hits["n"] == 3
 
 
 def test_picker_is_retried_until_the_window_is_ready():

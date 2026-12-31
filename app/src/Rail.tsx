@@ -5,6 +5,7 @@ import {
 import type { Conn } from "./App";
 import { STEPS, clock, parseInboxName, type Row, type Status } from "./meetings";
 import { recordingNow, type Recording } from "./recording";
+import { guardStop, pauseText, waitReason } from "./performanceModel";
 
 export type View = "meetings" | "clients" | "graph" | "import" | "settings";
 const DESTINATIONS: { id: View; label: string; icon: Icon }[] = [
@@ -95,8 +96,14 @@ export function statusLine(conn: Conn, status: Status | null, rows: Row[], downl
   const rest = [waiting ? `${waiting} waiting` : "", review ? `${review} to review` : ""].filter(Boolean).join(" · ");
   const gpu = status?.gpu;
   if (gpu?.paused) {
-    return { tone: "paused", icon: Pause, state: gpu.manual ? "Paused by you" : `Paused${gpu.reason ? `: ${gpu.reason}` : ""}`,
-      detail: rest || "Nothing waiting" };
+    if (guardStop(gpu)) {
+      return { tone: "failed", icon: WarningCircle, state: pauseText(gpu), detail: ["See Settings, AI engine", rest].filter(Boolean).join(" · ") };
+    }
+    return { tone: "paused", icon: Pause, state: pauseText(gpu), detail: rest || "Nothing waiting" };
+  }
+  const waits = waitReason(gpu);
+  if (waits && !rows.some((r) => r.stage === "recording")) {                // for the user to leave ("Run now" is in Settings), or for memory
+    return { tone: "paused", icon: Pause, state: waits, detail: rest || "Nothing waiting" };
   }
   const rec = rows.find((r) => r.stage === "recording");
   if (rec) {

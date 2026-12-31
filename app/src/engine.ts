@@ -38,6 +38,11 @@ export class Api {
     this.base = `http://127.0.0.1:${info.port}`;
   }
 
+  /** Whether this still is the running engine's address: a restart gives it a new port and token. */
+  isFor(info: { port: number; token: string }): boolean {
+    return info.port === this.info.port && info.token === this.info.token;
+  }
+
   async get<T>(path: string, params?: Record<string, string>): Promise<T> {
     const url = new URL(path, this.base);
     for (const [k, v] of Object.entries(params ?? {})) url.searchParams.set(k, v);

@@ -36,6 +36,15 @@ export function onShell<T>(event: string, handler: (payload: T) => void): () => 
   return () => { off.then((stop) => stop()); };
 }
 
+/** Files dropped anywhere on this window, as full paths; returns the unsubscribe function. */
+export function onFilesDropped(handler: (paths: string[]) => void): () => void {
+  if (!inApp) return () => {};
+  const off = import("@tauri-apps/api/webview").then(({ getCurrentWebview }) => getCurrentWebview().onDragDropEvent((e) => {
+    if (e.payload.type === "drop" && e.payload.paths.length) handler(e.payload.paths);
+  }));
+  return () => { off.then((stop) => stop(), () => {}); };
+}
+
 /** Which window this page is: the call popup or the main window. */
 export function isPopup(): boolean {
   const label = (window as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } } })

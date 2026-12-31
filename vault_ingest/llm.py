@@ -17,7 +17,7 @@ from typing import Callable, TypeVar
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from .config import Settings
+from .config import LOCAL_NO_PROXY, Settings
 from .gpu import GpuInterrupted, TTL_SECONDS, http_call, paused_now, run_external, timeout_label
 
 log = logging.getLogger("vault_ingest")
@@ -322,7 +322,7 @@ class OllamaLLM(LLM):
     def __init__(self, s: Settings):
         self.base = s.ollama_base_url.rstrip("/")
         self.model = s.llm_model
-        self.http = httpx.Client(timeout=s.llm_timeout)
+        self.http = httpx.Client(timeout=s.llm_timeout, mounts=LOCAL_NO_PROXY)
 
     def _complete(self, system: str, user: str) -> str:
         r = self.http.post(f"{self.base}/api/chat", json={
@@ -362,7 +362,7 @@ class OpenAICompatLLM(LLM):
     def __init__(self, s: Settings):
         self.base = s.openai_compat_base_url.rstrip("/")
         self.model = s.llm_model
-        self.http = httpx.Client(timeout=s.llm_timeout,
+        self.http = httpx.Client(timeout=s.llm_timeout, mounts=LOCAL_NO_PROXY,
                                  headers={"Authorization": f"Bearer {s.openai_compat_api_key}"})
 
     def _complete(self, system: str, user: str) -> str:
@@ -406,7 +406,7 @@ class LocalStudioLLM(LLM):
         self.gate = None                       # WorkGate; closing `http` from another thread cancels the request
         self._lms_tried = False
         self._lock = threading.RLock()
-        self._client_kwargs = dict(timeout=s.llm_timeout, transport=transport, auth=self._auth)
+        self._client_kwargs = dict(timeout=s.llm_timeout, transport=transport, auth=self._auth, mounts=LOCAL_NO_PROXY)
         self.http = httpx.Client(**self._client_kwargs)
 
     # read per request: the built-in engine's port and key are known only once llama-server has started

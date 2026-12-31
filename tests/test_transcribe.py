@@ -8,7 +8,7 @@ import pytest
 
 from conftest import make_pipeline, make_transcript
 
-from vault_ingest.transcribe import (PROMPT_CHAR_BUDGET, Segment, Transcript, build_initial_prompt, format_segments,
+from vault_ingest.transcribe import (PROMPT_CHAR_BUDGET, Segment, Transcript, audio_tracks, build_initial_prompt, format_segments,
                                      glossary_terms, interleave, whisper_options)
 from vault_ingest.vault import get_frontmatter
 
@@ -308,3 +308,30 @@ def test_doctor_reports_each_load():
         ("cpu", "int8", True, 0),
     ]
     assert "cuda fault" in rows[0]["stderr"]
+
+
+# ------------------------------------------------------------------ which files are one recording
+def _names(folder: Path, asked: str, *names: str, monkeypatch) -> list[tuple[str, str]]:
+    monkeypatch.setattr("vault_ingest.transcribe._audio_stream_count", lambda path: 1)
+    folder.mkdir(exist_ok=True)
+    for name in names:
+        (folder / name).write_bytes(b"x")
+    return [(p.name, role) for p, role in audio_tracks(folder / asked if asked else folder)]
+
+
+def test_another_call_in_the_inbox_is_never_taken_for_a_track(tmp_path, monkeypatch):
+    call = "Acme - 2026-12-30 - Budget call.m4a"
+    others = ("Globex - 2026-12-30 - Microsoft licences.m4a", "Globex - 2026-12-30 - Mic test.m4a",
+              "Initech - 2026-12-30 - System review.m4a", "Initech - 2026-12-30 - Desktop.m4a")
+    for asked in (call, *others):
+        assert _names(tmp_path / "inbox", asked, call, *others, monkeypatch=monkeypatch) == [(asked, "mixed")]
+
+
+def test_the_two_tracks_of_one_recording_are_found(tmp_path, monkeypatch):
+    pair = [("mic.wav", "mic"), ("system.wav", "other")]
+    assert _names(tmp_path / "app", "mic.wav", "mic.wav", "system.wav", monkeypatch=monkeypatch) == pair
+    assert _names(tmp_path / "app", "system.wav", monkeypatch=monkeypatch) == pair
+    assert _names(tmp_path / "app", "", monkeypatch=monkeypatch) == pair
+    assert _names(tmp_path / "meetily", "audio.mp4", "audio.mp4", "mic.wav", "system.wav", monkeypatch=monkeypatch) == pair
+    assert _names(tmp_path / "named", "Call 3_microphone.wav", "Call 3_microphone.wav", "Call 3_loopback.wav", "Call 4_loopback.wav",
+                  monkeypatch=monkeypatch) == [("Call 3_microphone.wav", "mic"), ("Call 3_loopback.wav", "other")]

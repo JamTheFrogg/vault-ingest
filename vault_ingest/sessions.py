@@ -20,8 +20,27 @@ def now_local() -> dt.datetime:
     return dt.datetime.now().astimezone().replace(microsecond=0)
 
 
+EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+
+
+def aware(d: dt.datetime) -> dt.datetime:
+    """`d` in this PC's time zone; a value without a zone is already local. Windows cannot convert dates before
+    3 January 1970, which is what a file or a phone with no date reports (1601, 1899, 1970): those get today's
+    offset, so one such file does not stop a whole listing."""
+    try:
+        return d.astimezone()
+    except (OSError, OverflowError, ValueError):
+        zone = dt.datetime.now().astimezone().tzinfo
+        return d.replace(tzinfo=zone) if d.tzinfo is None else d.astimezone(zone)
+
+
+def from_timestamp(ts: float) -> dt.datetime:
+    """Local time of a file time. Not `fromtimestamp`, which fails on Windows for a date of 1601."""
+    return aware(EPOCH + dt.timedelta(seconds=ts))
+
+
 def to_local(ts: float) -> dt.datetime:
-    return dt.datetime.fromtimestamp(ts).astimezone().replace(microsecond=0)
+    return from_timestamp(ts).replace(microsecond=0)
 
 
 def iso(d: dt.datetime | None) -> str | None:
@@ -32,7 +51,7 @@ def parse_iso(s) -> dt.datetime | None:
     if not s:
         return None
     d = dt.datetime.fromisoformat(str(s))
-    return d if d.tzinfo else d.astimezone()      # naive -> this PC's local time
+    return d if d.tzinfo else aware(d)            # naive -> this PC's local time
 
 
 def hms(seconds: float) -> str:

@@ -1,0 +1,109 @@
+name: Build packages
+
+# Builds the installers on all three systems. Called by installers.yml (every push to the working branch, or by hand)
+# and by release.yml (on a version tag). Nothing is signed. To sign, see the "Signing" notes at the end of this file.
+on:
+  workflow_call:
+    inputs:
+      use_cache:
+        description: Reuse the Rust build folder and the engine folder from earlier runs. Off for releases.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows installer
+            os: windows-latest
+            artifact: vault-ingest-windows
+            bundles: nsis
+            files: app/src-tauri/target/release/bundle/nsis/*-setup.exe
+          - name: macOS package (experimental)
+            os: macos-latest
+            artifact: vault-ingest-macos-experimental
+            bundles: dmg
+            files: app/src-tauri/target/release/bundle/dmg/*.dmg
+          - name: Linux packages (experimental)
+            os: ubuntu-22.04
+            artifact: vault-ingest-linux-experimental
+            bundles: appimage,deb
+            files: |
+              app/src-tauri/target/release/bundle/appimage/*.AppImage
+              app/src-tauri/target/release/bundle/deb/*.deb
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: System packages for the shell (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libasound2-dev patchelf xdg-utils
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.use_cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/src-tauri/target
+          key: cargo-package-${{ runner.os }}-${{ hashFiles('app/src-tauri/Cargo.lock') }}
+          restore-keys: cargo-package-${{ runner.os }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.use_cache
+        with:
+          path: app/src-tauri/engine
+          key: engine-${{ runner.os }}-${{ hashFiles('requirements-app.txt', 'scripts/build_engine.py') }}
+      # The Python engine folder (interpreter, locked packages, this repository's code) goes into the installer.
+      - name: Build the engine folder
+        run: python scripts/build_engine.py --out app/src-tauri/engine
+      - run: npm ci
+        working-directory: app
+      # Optional macOS signing: set these four repository secrets and the build signs and notarises.
+      - name: Signing settings (macOS, only when the secrets exist)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # An empty variable would make the bundler try to import an empty certificate, so only real values are exported.
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -n "${!name}" ]; then
+              echo "::add-mask::${!name}"
+              echo "$name=${!name}" >> "$GITHUB_ENV"
+            fi
+          done
+      - name: Build the installer
+        working-directory: app
+        run: npm run tauri build -- --config src-tauri/tauri.bundle.json --bundles ${{ matrix.bundles }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+
+# Signing, later
+#   Windows: add a certificate to "bundle.windows" in app/src-tauri/tauri.bundle.json (certificateThumbprint, or
+#            signCommand for a cloud signing service) and a step above that installs it from a repository secret.
+#   macOS:   the step above already passes the APPLE_* secrets on when they exist.
+#   Updates: TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD, once the updater is turned on.

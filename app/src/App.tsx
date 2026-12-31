@@ -2,19 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { downloadStatus, type Progress } from "./ai";
 import { ClientPage, ClientsList, type ClientRow } from "./Clients";
 import { Api, engineInfo, restartEngine, type EngineInfo } from "./engine";
-import { EmptyScreen } from "./EmptyScreen";
 import { GraphView } from "./GraphView";
+import { ImportScreen } from "./Import";
 import { MeetingDetail } from "./MeetingDetail";
 import { MeetingsList } from "./MeetingsList";
 import { buildRows, swatches, type MeetingsData, type Status } from "./meetings";
 import { crumbs, splitTarget } from "./note";
 import { Palette } from "./Palette";
-import type { Command, Hit, Item } from "./palette";
+import type { Command, Hit, Item } from "./paletteModel";
 import { NoteReader, obsidianUrl, openExternal } from "./Reader";
 import { Rail, type View } from "./Rail";
 import type { Recording } from "./recording";
+import { SetupGate } from "./Onboarding";
 import { Settings } from "./Settings";
-import { onShell } from "./shell";
+import { onFilesDropped, onShell } from "./shell";
 
 export type Conn = { state: "starting" } | { state: "ready"; api: Api } | { state: "stopped"; error: string };
 /** Where the window is: a section, the client open there, and a note opened over it (with its #heading). */
@@ -38,7 +39,10 @@ export function App() {
   const [versions, setVersions] = useState<Record<string, number>>({});      // path -> when it last changed on disk
   const [palette, setPalette] = useState<string | null>(null);              // the text it opens with; null: closed
   const [recent, setRecent] = useState<Hit[]>([]);
+  const [toast, setToast] = useState<{ text: string; open: boolean } | null>(null);   // phone news, with a way to the Import screen
+  const [dropped, setDropped] = useState<string[] | null>(null);           // files on their way to the Import screen
   const reload = useRef<number | undefined>(undefined);
+  const openImport = useRef<() => void>(() => {});
   const loc = history.list[history.at];
   const view = loc.view;
 
@@ -85,6 +89,9 @@ export function App() {
       setVersions((v) => ({ ...v, ...Object.fromEntries(paths.map((p) => [p, at])) }));
       soon();
     });
+    stream.addEventListener("phone.new_recordings", (e) => setToast({ text: (JSON.parse((e as MessageEvent).data) as { text: string }).text, open: true }));
+    stream.addEventListener("phone.notice", (e) => setToast({ text: (JSON.parse((e as MessageEvent).data) as { text: string }).text, open: false }));
+    stream.addEventListener("import.open", () => openImport.current());
     stream.addEventListener("download.progress", (e) => {
       const p = JSON.parse((e as MessageEvent).data) as Progress;
       setDownloads((d) => ({ ...d, [p.id]: p }));
@@ -115,6 +122,9 @@ export function App() {
       return { list: [...h.list.slice(0, h.at + 1), next].slice(-100), at: Math.min(h.at + 1, 99) };
     });
   }, []);
+  useEffect(() => { openImport.current = () => navigate({ view: "import" }); }, [navigate]);
+  useEffect(() => (api ? onFilesDropped((paths) => { setDropped(paths); navigate({ view: "import" }); }) : undefined), [api, navigate]);
+  const taken = useCallback(() => setDropped(null), []);
   const go = useCallback((delta: number) => setHistory((h) => ({ ...h, at: Math.max(0, Math.min(h.list.length - 1, h.at + delta)) })), []);
   const setView = useCallback((v: View) => navigate({ view: v, client: v === "clients" ? loc.client : null }), [navigate, loc.client]);
   const openNote = useCallback((target: string) => {
@@ -206,6 +216,7 @@ export function App() {
 
   return (
     <div className="app">
+      <SetupGate api={api} />
       <Rail view={view} onView={setView} conn={conn} status={status} rows={rows ?? []} recording={meetings?.recording ?? null}
         now={now} onRecord={() => act("/recording/start")} onStop={() => act("/recording/stop")} onSearch={() => setPalette("")}
         download={downloadStatus(Object.values(downloads))} />
@@ -240,8 +251,15 @@ export function App() {
             </div>
             {reader("Back to graph")}
           </>
-        ) : view === "settings" ? <Settings api={api} /> : loc.note ? reader("Back") : <EmptyScreen view={view} />}
+        ) : view === "settings" ? <Settings api={api} /> : loc.note ? reader("Back") : api ? <ImportScreen api={api} colours={colours} dropped={dropped} onTaken={taken} onMeetings={() => setView("meetings")} /> : null}
       </main>
+      {toast && (
+        <div className="toast" role="status">
+          <span>{toast.text}</span>
+          {toast.open && <button className="button" onClick={() => { navigate({ view: "import" }); setToast(null); }}>Open Import</button>}
+          <button className="icon-button" aria-label="Dismiss" onClick={() => setToast(null)}>×</button>
+        </div>
+      )}
       {palette !== null && (
         <Palette api={api} initial={palette} clients={clients ?? []} commands={commands} recent={recent}
           onPick={pick} onClose={() => setPalette(null)} />

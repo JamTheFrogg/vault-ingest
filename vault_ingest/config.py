@@ -9,6 +9,16 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+# For httpx clients (mounts=LOCAL_NO_PROXY): servers on this PC are reached directly. On Windows httpx takes the
+# proxy from the system settings but not its "don't use the proxy for local addresses" list, so without this a
+# proxy set in Windows would receive the calls meant for llama-server, LM Studio or the embedding server.
+LOCAL_NO_PROXY = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
+
+
+def is_local_url(url: str) -> bool:
+    host = re.sub(r"^[a-z]+://", "", str(url).lower()).split("/")[0].rsplit("@", 1)[-1]
+    return host.startswith(("127.0.0.1", "localhost", "[::1]"))
+
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = PACKAGE_DIR.parent
 
@@ -21,6 +31,15 @@ def home() -> Path:
 
 
 DEFAULT_ENV_FILE = home() / ".env"
+
+
+class SetupNeeded(SystemExit):
+    """No usable vault yet. On the command line this ends the program with its message, as before; `serve`
+    catches it and answers the desktop app's first-run setup instead. `problem` is `unset` or `missing`."""
+
+    def __init__(self, message: str, problem: str, vault: Path | None = None):
+        super().__init__(message)
+        self.problem, self.vault = problem, vault
 
 LLM_MODES = ("cloud", "local")
 LOCAL_PROVIDERS = ("openai_compat", "lmstudio", "ollama")
@@ -134,10 +153,10 @@ def load_settings(env_file: str | Path | None = None, **overrides) -> Settings:
 
     vault = overrides.pop("vault_path", None) or os.getenv("VAULT_PATH")
     if not vault:
-        raise SystemExit("VAULT_PATH is not set. Put it in .env (see .env.example).")
+        raise SetupNeeded("VAULT_PATH is not set. Put it in .env (see .env.example).", "unset")
     vault_path = Path(vault).expanduser().resolve()
     if not vault_path.is_dir():
-        raise SystemExit(f"VAULT_PATH does not exist or is not a folder: {vault_path}")
+        raise SetupNeeded(f"VAULT_PATH does not exist or is not a folder: {vault_path}", "missing", vault_path)
 
     mode = read_llm_mode()
     s = Settings(

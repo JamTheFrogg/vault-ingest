@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "vault-ingest",
-  "version": "0.1.0",
   "identifier": "io.github.jamthefrogg.vault-ingest",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -19,7 +18,9 @@
         "minWidth": 900,
         "minHeight": 600,
         "theme": "Dark",
-        "backgroundColor": "#181513"
+        "backgroundColor": "#181513",
+        "visible": false,
+        "focus": false
       }
     ],
     "security": {
@@ -28,10 +29,35 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "targets": [
+      "nsis",
+      "app",
+      "dmg",
+      "appimage",
+      "deb"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "publisher": "vault-ingest",
+    "copyright": "MIT License",
+    "license": "MIT",
+    "homepage": "https://github.com/JamTheFrogg/vault-ingest",
+    "category": "Productivity",
+    "shortDescription": "Turns recorded calls into notes in an Obsidian vault",
+    "longDescription": "Records a call, transcribes it on this computer and writes the notes as Markdown files into an Obsidian vault.",
     "windows": {
-      "nsis": { "installMode": "currentUser" }
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "14.6",
+      "signingIdentity": "-"
     }
   }
 }

@@ -62,7 +62,7 @@ def test_end_to_end_filename_convention(vault, settings):
     reg = json.loads((vault / "_System/ingest-log.json").read_text(encoding="utf-8"))
     [rec] = reg.values()
     assert rec["client"] == "Acme" and rec["chunks"] == len(parts)
-    assert (vault / "Personal/diary.md").read_text() == "private"
+    assert (vault / "Personal/diary.md").read_text(encoding="utf-8") == "private"
 
 
 def test_duplicate_file_goes_to_review(vault, settings):

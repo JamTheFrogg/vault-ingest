@@ -13,8 +13,13 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@fontsource/atkinson-hyperlegible-mono": "^5.3.1",
+    "@fontsource/atkinson-hyperlegible-next": "^5.3.1",
+    "@fontsource/literata": "^5.3.1",
     "@phosphor-icons/react": "^2.1.10",
-    "@tauri-apps/api": "^2.12.4",
+    "@tauri-apps/api": "~2.12.5",
+    "@tauri-apps/plugin-autostart": "^2.7.0",
+    "@tauri-apps/plugin-dialog": "~2.8.4",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

@@ -22,7 +22,7 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 # llama-server --embedding as a stub: the flags it got, /health, /v1/embeddings with the fake vectors
 STUB = r'''#!PYTHON
-import json, os, re, sys
+import json, os, re, socket, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 args = sys.argv[1:]
 port, key = int(args[args.index("--port") + 1]), os.environ.get("LLAMA_API_KEY", "")
@@ -30,6 +30,8 @@ open(os.environ.get("STUB_ARGS", os.devnull), "w").write(json.dumps(args))
 CONCEPTS = CONCEPTS_HERE
 FAKE
 class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"                        # keep-alive like llama-server: every reply has a length
+    timeout = 5
     def log_message(self, *a): pass
     def reply(self, code, obj):
         body = json.dumps(obj).encode()
@@ -41,7 +43,14 @@ class H(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != f"Bearer {key}":
             return self.reply(401, {"error": "Invalid API Key"})
         self.reply(200, {"data": [{"index": i, "embedding": fake_vector(t)} for i, t in enumerate(data["input"])]})
-ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+class S(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = sys.platform != "win32"        # Windows: no shared ports, bind exclusively
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+S(("127.0.0.1", port), H).serve_forever()
 '''
 
 
@@ -108,6 +117,19 @@ def test_the_client_batches_and_reports_a_server_that_is_gone(fake_embedder):
     with pytest.raises(EmbeddingUnavailable):
         EmbeddingClient("http://127.0.0.1:9/v1", "fake", timeout=2).embed(["x"])
 
+
+
+def test_the_client_tries_once_more_when_the_connection_is_dropped():
+    import httpx
+    calls = []
+
+    def answer(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise httpx.ReadError("connection reset", request=request)
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0]}]})
+    assert EmbeddingClient("http://127.0.0.1:1/v1", "fake", transport=httpx.MockTransport(answer)).embed(["x"]) == [[1.0]]
+    assert len(calls) == 2
 
 # ------------------------------------------------------------------ ranking
 def test_meaning_finds_a_note_without_the_words(index, fake_embedder):
@@ -216,7 +238,7 @@ def test_the_embedding_server_runs_on_the_processor_and_leaves_the_chat_settings
     server = EmbeddingServer(settings, root=embed_home)
     try:
         info = server.start()
-        args = json.loads((tmp_path / "args.json").read_text())
+        args = json.loads((tmp_path / "args.json").read_text(encoding="utf-8"))
         assert args[:2] == ["-m", str(embed_home / "models" / "bge-m3" / "bge-m3-Q8_0.gguf")]
         for flag, value in (("-ngl", "0"), ("--device", "none"), ("--alias", "bge-m3"), ("-ub", "2048")):
             assert args[args.index(flag) + 1] == value

@@ -70,8 +70,8 @@
     },
     {
       "id": "gemma-4-12b", "kind": "chat", "alias": "gemma-4-12b",
-      "title": "Gemma 4 12B", "note": "Best notes on this computer. Needs a graphics card with 8 GB or a Mac with 16 GB.",
-      "min_vram_mb": 7500, "min_ram_mb": 16000, "licence": "apache-2.0",
+      "title": "Gemma 4 12B", "note": "Best notes on this computer. For a graphics card with more than 8 GB, or a Mac with 16 GB.",
+      "min_vram_mb": 9000, "min_ram_mb": 16000, "licence": "apache-2.0",
       "source": "https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF",
       "files": [
         {"name": "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf", "role": "model", "size": 6720000000, "size_exact": false, "sha256": null,
@@ -82,7 +82,7 @@
     },
     {
       "id": "gemma-4-e4b", "kind": "chat", "alias": "gemma-4-e4b",
-      "title": "Gemma 4 E4B", "note": "Lighter and faster, weaker notes. For smaller graphics cards and the processor.",
+      "title": "Gemma 4 E4B", "note": "Lighter and faster, weaker notes. For graphics cards with 8 GB or less, and the processor.",
       "min_vram_mb": 0, "min_ram_mb": 8000, "licence": "apache-2.0",
       "source": "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF",
       "files": [

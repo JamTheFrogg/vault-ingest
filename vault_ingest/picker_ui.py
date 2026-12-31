@@ -142,6 +142,10 @@ class PickerWindow:
     def refresh_session(self, session) -> None:
         self.queue.put(("refresh", session))
 
+    def call(self, action) -> None:
+        """Run `action(root)` on the window's thread. Other windows that share this Tk are built this way."""
+        self.queue.put(("call", action))
+
     def close(self) -> None:
         self.queue.put(("quit",))
 
@@ -265,6 +269,11 @@ class PickerWindow:
                         self.shown = False
                 elif kind == "refresh":
                     self._refresh(cmd[1])
+                elif kind == "call":
+                    try:
+                        cmd[1](self.root)
+                    except Exception:  # noqa: BLE001  a broken extra window must not stop the picker
+                        log.exception("A window on the picker's thread failed")
         except queue.Empty:
             pass
         self.root.after(50, self._poll)

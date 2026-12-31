@@ -1,0 +1,51 @@
+name: Release
+
+# Push a tag such as v1.0.0 and this builds every package into a DRAFT release with generated notes.
+# Nothing is published until you open the draft on GitHub and press Publish. Nothing is signed (see build-packages.yml).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Tag matches the version in the files
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python scripts/check_version.py "${{ github.ref_name }}"
+
+  build:
+    needs: version
+    uses: ./.github/workflows/build-packages.yml
+    with:
+      use_cache: false
+    secrets: inherit
+
+  draft:
+    name: Draft release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: packages
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          NOTES: "The Windows installer is the supported download. The macOS and Linux packages are experimental and unsigned: see the README."
+        run: |
+          ls -R packages
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+          mapfile -t files < <(find packages -type f)          # the Linux packages are one folder deeper than the others
+          gh release create "$TAG" --draft --generate-notes --notes "$NOTES" --verify-tag --title "vault-ingest ${TAG#v}" $prerelease "${files[@]}"

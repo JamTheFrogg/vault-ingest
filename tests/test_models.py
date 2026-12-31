@@ -1,14 +1,14 @@
 import hashlib
 import io
 import json
+import os
 import tarfile
-import threading
 import time
 import zipfile
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from conftest import StubHandler, stub_server
 from vault_ingest import models
 from vault_ingest.models import Downloads, hardware, load_catalogue, validate
 
@@ -65,13 +65,39 @@ def test_changing_the_model_is_a_catalogue_edit(tmp_path):
 
 
 # ------------------------------------------------------------------ hardware
-def test_an_8_gb_nvidia_card_gets_the_12b_and_cuda():
+def test_an_8_gb_nvidia_card_gets_the_light_model_and_cuda():
     hw = hardware(CAT, nvidia_text="NVIDIA GeForce RTX 3070, 8192\n", system="Windows", ram_mb=32768)
     assert hw["gpu"] == "nvidia" and hw["vram_mb"] == 8192
-    assert hw["recommend"] == "gemma-4-12b" and hw["backend"] == "cuda" and hw["whisper_device"] == "cuda"
+    assert hw["recommend"] == "gemma-4-e4b" and hw["backend"] == "cuda" and hw["whisper_device"] == "cuda"
     rows = [e["id"] for e in models.for_machine(CAT, hw)]
     assert rows == ["llama-win-cuda", "gemma-4-12b", "gemma-4-e4b", "whisper-large-v3", "cuda-libs-win",
-                    "llama-win-cpu", "bge-m3"]
+                    "llama-win-cpu", "bge-m3"]                    # the 12B is still there to choose
+
+
+@pytest.mark.parametrize("card_mb, model, small", [
+    (4096, "gemma-4-e4b", True),         # 4 GB
+    (6144, "gemma-4-e4b", True),         # 6 GB
+    (8188, "gemma-4-e4b", True),         # 8 GB as nvidia-smi reports it
+    (8192, "gemma-4-e4b", True),
+    (12282, "gemma-4-12b", False),       # 12 GB
+    (24564, "gemma-4-12b", False),       # 24 GB
+])
+def test_the_default_built_in_model_by_card_size(card_mb, model, small):
+    hw = hardware(CAT, nvidia_text=f"NVIDIA GeForce RTX, {card_mb}\n", system="Windows", ram_mb=32768)
+    assert hw["builtin_default"] == model and hw["recommend"] == model and hw["small_card"] is small
+    # a card of 8 GB or less: the 12B stays selectable, with a plain warning next to it and the reason on screen
+    assert ("gemma-4-12b" in hw["warnings"]) is small
+    assert "gemma-4-e4b" not in hw["warnings"]
+    if small:
+        assert "8 GB or less" in hw["reason"] and "much slower" in hw["warnings"]["gemma-4-12b"]
+        assert "gemma-4-12b" in [e["id"] for e in models.for_machine(CAT, hw)]
+
+
+def test_without_a_card_the_built_in_default_is_the_light_model():
+    hw = hardware(CAT, nvidia_text=None, system="Windows", ram_mb=16000, smi=lambda: None)
+    assert hw["builtin_default"] == "gemma-4-e4b" and hw["small_card"] is False
+    assert hw["recommend"] == "cloud"                             # the engine offered first is still the Claude API
+    assert "processor" in hw["warnings"]["gemma-4-12b"]
 
 
 def test_a_small_card_gets_the_light_model_and_the_biggest_card_counts():
@@ -113,14 +139,12 @@ class Files:
 def server():
     files = Files()
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
+    class Handler(StubHandler):
         def do_GET(self):
             body = files.data.get(self.path)
             if body is None:
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             rng = self.headers.get("Range")
@@ -128,6 +152,7 @@ def server():
             start = int(rng.split("=")[1].rstrip("-")) if rng and not files.ignore_range else 0
             if start >= len(body) and rng:
                 self.send_response(416)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             self.send_response(206 if start else 200)
@@ -139,17 +164,15 @@ def server():
             for i in range(start, len(body), 4096):
                 if files.cut_after is not None and sent >= files.cut_after:
                     files.cut_after = None
-                    return                                 # the connection ends early
+                    return self.drop_connection()          # the connection ends early
                 self.wfile.write(body[i:i + 4096])
                 sent += 4096
                 if files.slow:
                     time.sleep(files.slow)
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    files.base = f"http://127.0.0.1:{httpd.server_address[1]}"
-    yield files
-    httpd.shutdown()
+    with stub_server(Handler) as httpd:
+        files.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        yield files
 
 
 def chat_catalogue(base: str, payload: bytes, *, sha: str | None = "right", size_exact=False) -> dict:
@@ -307,7 +330,7 @@ def test_a_server_build_is_unpacked_and_found(server, tmp_path):
     assert run(Downloads(tmp_path, cat, lambda e: None), "llama-linux-cpu")["state"] == "done"
     exe = models.server_binary(cat, tmp_path, "cpu", "linux")
     assert exe == tmp_path / "bin" / "llama" / "b1-cpu" / "llama-b1" / "llama-server"
-    assert exe.stat().st_mode & 0o111
+    assert os.name == "nt" or exe.stat().st_mode & 0o111      # Windows has no executable bit
     assert not (tmp_path / "downloads" / "llama-linux-cpu" / "llama.tar.gz").exists()   # the archive is gone
 
 

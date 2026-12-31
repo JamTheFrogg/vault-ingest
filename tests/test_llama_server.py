@@ -19,7 +19,7 @@ from vault_ingest.watcher_meetings import load_config
 # A stand-in for llama-server: the flags the manager passes, /health (503 while "loading"), /v1/models,
 # and a streamed chat answer that needs the key from LLAMA_API_KEY.
 STUB = r'''#!PYTHON
-import json, os, sys, threading, time
+import json, os, socket, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 args = sys.argv[1:]
 opt = lambda name: args[args.index(name) + 1]
@@ -30,6 +30,8 @@ if os.environ.get("STUB_FAIL"):
 print("load_tensors: offloaded 31/33 layers to GPU", flush=True)
 ready = time.time() + 0.4
 class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"                        # keep-alive like llama-server: every reply has a length
+    timeout = 5
     def log_message(self, *a): pass
     def reply(self, code, obj):
         body = json.dumps(obj).encode()
@@ -46,11 +48,22 @@ class H(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != f"Bearer {key}":
             return self.reply(401, {"error": "Invalid API Key"})
         answer = json.dumps({"context": "A kickoff about the spring campaign.", "points": ["Budget 12000 EUR", "Deadline 15 March", "Review terms"]})
-        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+        def chunk(text):
+            data = text.encode(); self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
         for piece in (answer[:20], answer[20:]):
-            self.wfile.write(f"data: {json.dumps({'choices': [{'delta': {'content': piece}}]})}\n\n".encode())
-        self.wfile.write(f"data: {json.dumps({'choices': [], 'usage': {'completion_tokens': 42}})}\n\ndata: [DONE]\n\n".encode())
-ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+            chunk(f"data: {json.dumps({'choices': [{'delta': {'content': piece}}]})}\n\n")
+        chunk(f"data: {json.dumps({'choices': [], 'usage': {'completion_tokens': 42}})}\n\ndata: [DONE]\n\n")
+        self.wfile.write(b"0\r\n\r\n")
+class S(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = sys.platform != "win32"        # Windows: no shared ports, bind exclusively
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+S(("127.0.0.1", port), H).serve_forever()
 '''
 
 
@@ -91,13 +104,13 @@ def test_the_server_starts_with_the_catalogue_model_answers_and_stops(builtin, h
     m = manager(builtin, home)
     try:
         assert m.ensure_loaded() == "gemma-4-e4b"
-        args = json.loads((tmp_path / "args.json").read_text())
+        args = json.loads((tmp_path / "args.json").read_text(encoding="utf-8"))
         model_dir = home / "models" / "gemma-4-e4b"
         assert args[:4] == ["-m", str(model_dir / "gemma-4-E4B-it-Q4_K_M.gguf"), "--mmproj", str(model_dir / "mmproj-F16.gguf")]
         for flag, value in (("--host", "127.0.0.1"), ("--alias", "gemma-4-e4b"), ("-ngl", "auto"), ("-np", "1"), ("-c", "8192")):
             assert args[args.index(flag) + 1] == value
         assert "--api-key" not in args                           # the key goes in the environment
-        info = json.loads((home / "state" / "llama-server.json").read_text())
+        info = json.loads((home / "state" / "llama-server.json").read_text(encoding="utf-8"))
         assert builtin.openai_compat_base_url == f"http://127.0.0.1:{info['port']}/v1"
         assert m.list_models() == [{"id": "gemma-4-e4b", "type": "llm", "state": "loaded"}] and m.ours_loaded()
         llm = make_llm(builtin)                                   # the existing client, unchanged in use
@@ -121,7 +134,7 @@ def test_the_other_engine_process_uses_the_same_server_and_a_pause_there_stops_i
     serve = manager(serve_settings, home)
     try:
         watch.ensure_loaded()
-        pid = json.loads((home / "state" / "llama-server.json").read_text())["pid"]
+        pid = json.loads((home / "state" / "llama-server.json").read_text(encoding="utf-8"))["pid"]
         assert serve.ours_loaded() and serve.managed_loaded_ids() == ["gemma-4-e4b"]
         serve.unload_chat()                                       # what GpuService does when it pauses
         assert not llama_server._is_llama(pid)
@@ -248,7 +261,9 @@ def test_ai_settings_show_this_computers_downloads(engine):
     client = TestClient(make_app(engine, TOKEN), base_url="http://127.0.0.1")
     assert client.get("/settings/ai").status_code == 401
     data = client.get("/settings/ai", headers=AUTH).json()
-    assert data["engine"] == "cloud" and data["model"] == "gemma-4-12b" and data["hardware"]["vram_mb"] == 8192
+    # an 8 GB card: the light model is the built-in default, and the 12B carries a warning
+    assert data["engine"] == "cloud" and data["model"] == "gemma-4-e4b" and data["hardware"]["vram_mb"] == 8192
+    assert data["hardware"]["builtin_default"] == "gemma-4-e4b" and "gemma-4-12b" in data["hardware"]["warnings"]
     assert [i["id"] for i in data["items"]] == ["llama-win-cuda", "gemma-4-12b", "gemma-4-e4b", "whisper-large-v3",
                                                 "cuda-libs-win", "llama-win-cpu", "bge-m3"]
     assert [i["id"] for i in data["items"] if i["optional"]] == ["llama-win-cpu", "bge-m3"]
@@ -261,12 +276,12 @@ def test_choosing_an_engine_writes_env_and_reloads(engine, vault):
     client = TestClient(make_app(engine, TOKEN), base_url="http://127.0.0.1")
     r = client.patch("/settings/ai", headers=AUTH, json={"engine": "builtin", "model": "gemma-4-e4b"})
     assert r.status_code == 200 and r.json()["engine"] == "builtin" and r.json()["model"] == "gemma-4-e4b"
-    text = engine.env_file.read_text()
+    text = engine.env_file.read_text(encoding="utf-8")
     assert "LLM_MODE=local" in text and "LOCAL_ENGINE=builtin" in text and "BUILTIN_MODEL=gemma-4-e4b" in text
     assert engine.s.local_engine == "builtin" and engine.s.llm_model == "gemma-4-e4b"
     r = client.patch("/settings/ai", headers=AUTH, json={"engine": "ollama", "address": "http://localhost:11434/"})
     assert r.json()["engine"] == "ollama" and r.json()["address"] == "http://localhost:11434"
-    assert engine.s.openai_compat_base_url == "http://localhost:11434/v1" and "LOCAL_ENGINE=server" in engine.env_file.read_text()
+    assert engine.s.openai_compat_base_url == "http://localhost:11434/v1" and "LOCAL_ENGINE=server" in engine.env_file.read_text(encoding="utf-8")
     r = client.patch("/settings/ai", headers=AUTH, json={"engine": "cloud"})
     assert r.status_code == 400 and "key" in r.json()["error"]
     r = client.patch("/settings/ai", headers=AUTH, json={"engine": "cloud", "api_key": "sk-ant-test-1234567890"})
@@ -283,6 +298,44 @@ def test_a_change_waits_while_a_meeting_is_being_written(engine, vault):
     assert engine._ai_pending and engine.s.effective_mode != "local"
     (vault / "_System" / "ingest-status.json").write_text(json.dumps({"file": "", "step": ""}))
     assert engine._apply_ai() and not engine._ai_pending and engine.s.local_engine == "lmstudio"
+
+
+def test_another_ai_engine_keeps_the_memory_guard_and_a_stopped_watcher_is_no_crash(engine, vault):
+    from vault_ingest.app import WatchChild
+    from vault_ingest.gpu import GpuRules, GpuService, activate
+    from vault_ingest.guard import Reading, RunFile
+
+    class Proc:
+        pid, code = 1, None
+
+        def poll(self):
+            return self.code
+
+        def terminate(self):
+            self.code = -15
+
+        def wait(self, timeout=None):
+            return self.code
+
+    engine.gpu = GpuService(engine.s, GpuRules(), None, is_companion=True, detect=lambda: None)
+    before = engine.gpu.manager
+    engine.watch = WatchChild(["watch"], popen=lambda *a, **k: Proc())
+    engine.watch.poll(0)
+    run_file = RunFile(engine.s.system, "watcher")
+    run_file.write("Voice 004.m4a", True, Reading())
+    try:
+        engine.change_ai({"engine": "ollama", "address": "http://localhost:11434"})
+        now = engine.gpu.manager
+        assert now is not before and now.gate is engine.gpu.gate and now.refuse == engine.gpu._memory_refused
+        assert run_file.cut_off() is None                      # we ended it: not a run that was cut off
+        engine.watch.poll(0)
+        engine.watch.proc.code = 1                             # this one crashed by itself
+        run_file.write("Voice 004.m4a", True, Reading())
+        engine._stop_watch()
+        assert run_file.cut_off()["tight"] is True
+    finally:
+        activate(None)
+        engine.gpu = engine.watch = None
 
 
 def test_downloads_start_only_when_asked_and_unknown_ones_are_404(engine):

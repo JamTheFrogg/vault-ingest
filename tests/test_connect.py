@@ -68,7 +68,7 @@ def test_a_tool_that_is_not_installed_and_a_first_connection(tmp_path):
     row = connect.status("cursor", WANT, path=path, appimage=False)
     assert row["state"] == "not_connected" and row["old"] == [] and json.loads(row["snippet"]) == {"mcpServers": {"vault": WANT}}
     assert connect.connect("cursor", WANT, path=path) == {"path": str(path), "backup": None}
-    assert json.loads(path.read_text()) == {"mcpServers": {"vault": WANT}}
+    assert json.loads(path.read_text(encoding="utf-8")) == {"mcpServers": {"vault": WANT}}
     assert connect.status("cursor", WANT, path=path, appimage=False)["state"] == "connected"
 
 
@@ -80,15 +80,15 @@ def test_claude_desktop_keeps_its_settings_and_other_servers(tmp_path):
     row = connect.status("claude", WANT, path=path, appimage=False)
     assert row["state"] == "not_connected" and row["old"] == ["obsidian"]
     done = connect.connect("claude", WANT, path=path)
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     assert data == {**CLAUDE, "mcpServers": {**CLAUDE["mcpServers"], "vault": WANT}}       # the old entry stays
-    assert Path(done["backup"]).read_text() == original and backups(path) == [Path(done["backup"])]
+    assert Path(done["backup"]).read_text(encoding="utf-8") == original and backups(path) == [Path(done["backup"])]
     with pytest.raises(ConnectError):
         connect.remove_old("claude", "github", path=path)             # only an old obsidian entry, on request
     connect.remove_old("claude", "obsidian", path=path)
-    assert json.loads(path.read_text())["mcpServers"] == {"github": CLAUDE["mcpServers"]["github"], "vault": WANT}
+    assert json.loads(path.read_text(encoding="utf-8"))["mcpServers"] == {"github": CLAUDE["mcpServers"]["github"], "vault": WANT}
     connect.disconnect("claude", path=path)
-    assert json.loads(path.read_text()) == {"globalShortcut": "Ctrl+Space",
+    assert json.loads(path.read_text(encoding="utf-8")) == {"globalShortcut": "Ctrl+Space",
                                             "mcpServers": {"github": CLAUDE["mcpServers"]["github"]}}
     assert len(backups(path)) == 3                                    # one before every write
 
@@ -99,7 +99,7 @@ def test_codex_toml_is_edited_as_text(tmp_path):
     path.write_text(CODEX, encoding="utf-8")
     assert connect.status("codex", WANT, path=path, appimage=False)["old"] == ["obsidian"]
     connect.connect("codex", WANT, path=path)
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     data = tomllib.loads(text)
     assert data["mcp_servers"]["vault"] == WANT                      # Windows paths survive as literal strings
     assert text.startswith(CODEX.rstrip("\n")) and "# keep this comment" in text
@@ -108,11 +108,11 @@ def test_codex_toml_is_edited_as_text(tmp_path):
     moved = {**WANT, "command": "/opt/vault-ingest/engine/bin/python3"}
     assert connect.status("codex", moved, path=path, appimage=False)["state"] == "changed"
     connect.connect("codex", moved, path=path)
-    assert path.read_text().count("[mcp_servers.vault]") == 1
-    assert tomllib.loads(path.read_text())["mcp_servers"]["vault"]["command"] == moved["command"]
+    assert path.read_text(encoding="utf-8").count("[mcp_servers.vault]") == 1
+    assert tomllib.loads(path.read_text(encoding="utf-8"))["mcp_servers"]["vault"]["command"] == moved["command"]
     connect.remove_old("codex", "obsidian", path=path)
     connect.disconnect("codex", path=path)
-    left = tomllib.loads(path.read_text())
+    left = tomllib.loads(path.read_text(encoding="utf-8"))
     assert set(left["mcp_servers"]) == {"docs"} and left["model"] == "gpt-6" and "profiles" in left
     assert len(backups(path)) == 4
 
@@ -125,13 +125,13 @@ def test_a_file_the_tool_cannot_read_is_never_changed(tmp_path):
     assert row["state"] == "error" and "cannot be read" in row["reason"]
     with pytest.raises(ConnectError):
         connect.connect("cursor", WANT, path=path)
-    assert path.read_text() == '{"mcpServers": {"a": {"command": "x"},}' and backups(path) == []
+    assert path.read_text(encoding="utf-8") == '{"mcpServers": {"a": {"command": "x"},}' and backups(path) == []
     # a TOML layout this app does not edit: refused, untouched
     codex = tmp_path / "config.toml"
     codex.write_text('mcp_servers.vault = { command = "x" }\n', encoding="utf-8")
     with pytest.raises(ConnectError):
         connect.connect("codex", WANT, path=codex)
-    assert codex.read_text() == 'mcp_servers.vault = { command = "x" }\n' and backups(codex) == []
+    assert codex.read_text(encoding="utf-8") == 'mcp_servers.vault = { command = "x" }\n' and backups(codex) == []
 
 
 def test_the_appimage_offers_only_the_copy(tmp_path):
