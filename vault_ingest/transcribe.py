@@ -616,8 +616,10 @@ def audio_tracks(path: Path) -> list[tuple[Path, str]]:
     end up in this call's transcript."""
     folder = path if path.is_dir() else path.parent
     files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS) if folder.is_dir() else []
-    # a recording's own folder (Meetily's audio.mp4 may have the two tracks beside it), or one file among others
-    wanted = [p for p in files if path.is_dir() or path.name.lower() == "audio.mp4" or p == path]
+    wanted = [p for p in files if path.is_dir() or p == path]          # a recording's own folder, or one file among others
+    if path.name.lower() == "audio.mp4":
+        # Meetily's mix may have its two tracks beside it: "mic" and "system", with no call's name in them
+        wanted += [p for p in files if (track := _track(p)) and not track[1]]
     for first in wanted:
         mine = _track(first)
         for second in files if mine else ():

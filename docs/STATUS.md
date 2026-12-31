@@ -22,7 +22,7 @@ processes), and what is known not to work. If a line is not here, nobody has che
 ## Tested only with stand-ins
 
 These pass automated tests, but no test touched the real thing. Counts are from the last run on Windows with Python
-3.12 and Node 22: 619 Python tests (7 skipped), 66 UI tests and 18 Rust tests pass.
+3.12 and Node 22: 633 Python tests (7 skipped), 66 UI tests and 18 Rust tests pass.
 
 | What | Stand-in used |
 |---|---|

@@ -88,9 +88,9 @@ start_after_seconds = 15
 # Windows can leave an app marked as "using the microphone" after a crash; marks older than this are ignored
 max_hours = 8
 # never a meeting (regex, matched against the app's package name or exe path). Meetily is here because it
-# holds the microphone while it records.
+# holds the microphone while it records. '(?<!m)steam' is Steam, but not "MSTeams".
 ignore = ['meetily', 'SoundRecorder', 'VoiceRecorder', 'obs(32|64)?\.exe', 'NVIDIA Broadcast', 'PowerToys',
-          'claude\.exe', 'ChatGPT', 'steam', 'SpeechRuntime', 'Cortana', 'vault-ingest', 'python',
+          'claude\.exe', 'ChatGPT', '(?<!m)steam', 'SpeechRuntime', 'Cortana', 'vault-ingest', 'python',
           # macOS and Linux
           '(^|/)obs$', 'OBS\.app', 'Voice Memos', 'QuickTime Player', 'corespeechd', 'Siri', 'Claude\.app',
           'gnome-sound-recorder', 'audacity', 'speech-dispatcher', 'easyeffects']

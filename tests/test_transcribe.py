@@ -327,6 +327,14 @@ def test_another_call_in_the_inbox_is_never_taken_for_a_track(tmp_path, monkeypa
         assert _names(tmp_path / "inbox", asked, call, *others, monkeypatch=monkeypatch) == [(asked, "mixed")]
 
 
+def test_an_audio_mp4_in_the_inbox_is_not_given_another_calls_tracks(tmp_path, monkeypatch):
+    files = ("audio.mp4", "Globex - mic.wav", "Globex - system.wav")
+    assert _names(tmp_path / "inbox", "audio.mp4", *files, monkeypatch=monkeypatch) == [("audio.mp4", "mixed")]
+    # its own tracks have no name of their own: they win, whatever else lies beside them
+    assert _names(tmp_path / "inbox", "audio.mp4", "mic.wav", "system.wav", monkeypatch=monkeypatch) == [
+        ("mic.wav", "mic"), ("system.wav", "other")]
+
+
 def test_the_two_tracks_of_one_recording_are_found(tmp_path, monkeypatch):
     pair = [("mic.wav", "mic"), ("system.wav", "other")]
     assert _names(tmp_path / "app", "mic.wav", "mic.wav", "system.wav", monkeypatch=monkeypatch) == pair

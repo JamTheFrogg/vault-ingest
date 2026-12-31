@@ -45,6 +45,13 @@ def test_known_apps_are_named_and_meetily_is_ignored(cfg):
     assert watcher(0) == [] and watcher(100) == []
 
 
+def test_ignoring_steam_does_not_ignore_teams(cfg):
+    steam = MicUser(r"C:\Program Files (x86)\Steam\steam.exe")
+    watcher = MicWatcher(cfg.mic, reader=lambda: [TEAMS, steam])
+    watcher(0)
+    assert watcher(100) == [TEAMS]
+
+
 def test_microphone_must_be_held_before_it_counts(cfg):
     users = [WHATSAPP]
     watcher = MicWatcher(cfg.mic, reader=lambda: users)
