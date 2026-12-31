@@ -68,8 +68,10 @@ S(("127.0.0.1", port), H).serve_forever()
 
 
 @pytest.fixture
-def home(tmp_path):
-    """A data folder with a downloaded server build (the stub) and a downloaded model."""
+def home(tmp_path, monkeypatch):
+    """A data folder with a downloaded server build (the stub) and a downloaded model. The stub stands in for the
+    Linux processor build on every system: a Mac has only a build that uses its graphics."""
+    monkeypatch.setattr(models, "this_os", lambda system=None: "linux")
     cat = models.load_catalogue()
     root = tmp_path / "home"
     build = models.entry(cat, "llama-linux-cpu")
